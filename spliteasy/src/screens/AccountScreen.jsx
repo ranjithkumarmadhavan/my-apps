@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { auth } from '../lib/api';
 import { navigate } from '../lib/router';
 import { Avatar, ErrorText, TopBar, useToast } from '../components/ui.jsx';
+import PasswordInput from '../components/PasswordInput.jsx';
 import CurrencySelect from '../components/CurrencySelect.jsx';
 import { InstallSection } from '../components/AppBars.jsx';
 import { cacheClear } from '../lib/offlineCache';
@@ -97,8 +98,7 @@ export default function AccountScreen({ user, onUser }) {
           {user.hasPassword && (
             <label className="field">
               <span>Current password</span>
-              <input
-                type="password"
+              <PasswordInput
                 autoComplete="current-password"
                 required
                 value={pw.current}
@@ -108,8 +108,7 @@ export default function AccountScreen({ user, onUser }) {
           )}
           <label className="field">
             <span>New password</span>
-            <input
-              type="password"
+            <PasswordInput
               autoComplete="new-password"
               required
               minLength={8}
@@ -181,7 +180,7 @@ function DeleteAccount({ user, onUser }) {
       {user.hasPassword && (
         <label className="field">
           <span>Your password</span>
-          <input type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} />
+          <PasswordInput autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} />
         </label>
       )}
       <label className="field">

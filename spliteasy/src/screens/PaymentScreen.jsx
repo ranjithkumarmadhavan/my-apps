@@ -39,8 +39,8 @@ function PaymentForm({ state, query }) {
   const q = (k) => query.get(k);
   const startCur = q('currency') || group.currency;
 
-  const [from, setFrom] = useState(Number(q('from')) || meId);
-  const [to, setTo] = useState(Number(q('to')) || active.find((m) => m.id !== meId)?.id || meId);
+  const [from, setFrom] = useState(Number(q('from')) || meId || active[0]?.id);
+  const [to, setTo] = useState(Number(q('to')) || active.find((m) => m.id !== (meId || active[0]?.id))?.id || meId);
   const [currency, setCurrency] = useState(startCur);
   const [amountText, setAmountText] = useState(q('amount') ? toMajorString(Number(q('amount')), startCur) : '');
   const [date, setDate] = useState(todayISO());

@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { api } from '../lib/api';
 import { fullUrl, linkProps, navigate } from '../lib/router';
 import { balances, combine, formatMoney, settlePlan } from '../lib/money';
-import { people, useGroup } from '../lib/useGroup';
+import { ADMIN_MEMBER, people, useGroup } from '../lib/useGroup';
 import { groupCsv, downloadCsv } from '../lib/csv';
 import {
   Avatar,
@@ -18,23 +18,26 @@ import {
   SyncNote,
 } from '../components/ui.jsx';
 import CurrencySelect from '../components/CurrencySelect.jsx';
+import NotesTab, { PinnedStrip } from './NotesTab.jsx';
 import { GROUP_EMOJIS } from './NewGroupScreen.jsx';
 
 const TABS = [
   { value: 'expenses', label: 'Expenses' },
   { value: 'balances', label: 'Balances' },
+  { value: 'notes', label: 'Notes' },
   { value: 'people', label: 'People' },
   { value: 'activity', label: 'Activity' },
 ];
 
-export default function GroupScreen({ id, tab }) {
+export default function GroupScreen({ id, tab, noteId, user }) {
   const { state, error, offline, syncedAt, reload } = useGroup(id);
   const [settings, setSettings] = useState(false);
+  const [addingNote, setAddingNote] = useState(false);
 
   if (!state) {
     return (
       <>
-        <TopBar back="/" />
+        <TopBar back={user.isAdmin ? '/admin?tab=groups' : '/'} />
         <main className="wrap page">
           {error ? (
             <ErrorText error={error} />
@@ -49,6 +52,7 @@ export default function GroupScreen({ id, tab }) {
   }
 
   const { group } = state;
+  const adminView = state.meId === ADMIN_MEMBER; // someone else's group, opened from the dashboard
   const myNet = {};
   for (const [cur, net] of Object.entries(balances(state.expenses, state.payments))) {
     if (net[state.meId]) myNet[cur] = net[state.meId];
@@ -57,7 +61,7 @@ export default function GroupScreen({ id, tab }) {
   return (
     <>
       <TopBar
-        back="/"
+        back={adminView ? '/admin?tab=groups' : '/'}
         title={`${group.emoji} ${group.name}`}
         right={
           <button className="icon-btn" aria-label="Group settings" onClick={() => setSettings(true)}>
@@ -71,6 +75,11 @@ export default function GroupScreen({ id, tab }) {
       />
       <main className="wrap page has-fab">
         <SyncNote offline={offline} syncedAt={syncedAt} />
+        {adminView ? (
+          <p className="note warn">
+            <strong>Admin view.</strong> You're not a member of this group. Any change you make shows here as “System admin”.
+          </p>
+        ) : (
         <section className="group-hero">
           <div className="my-balance">
             {Object.keys(myNet).length ? (
@@ -99,20 +108,29 @@ export default function GroupScreen({ id, tab }) {
             </a>
           )}
         </section>
+        )}
 
         <div className="tabs-wrap">
           <Segmented label="Group sections" value={tab} options={TABS} onChange={(t) => navigate(`/g/${id}?tab=${t}`, { replace: true })} />
         </div>
 
+        {tab === 'expenses' && <PinnedStrip state={state} />}
         {tab === 'expenses' && <ExpensesTab state={state} reload={reload} />}
         {tab === 'balances' && <BalancesTab state={state} />}
+        {tab === 'notes' && <NotesTab state={state} noteId={noteId} reload={reload} adding={addingNote} onAddDone={() => setAddingNote(false)} />}
         {tab === 'people' && <PeopleTab state={state} reload={reload} />}
         {tab === 'activity' && <ActivityTab state={state} />}
       </main>
 
-      <a className="fab" {...linkProps(`/g/${id}/expense/new`)}>
-        <span aria-hidden>+</span> Add expense
-      </a>
+      {tab === 'notes' ? (
+        <button className="fab" onClick={() => setAddingNote(true)}>
+          <span aria-hidden>+</span> Add note
+        </button>
+      ) : (
+        <a className="fab" {...linkProps(`/g/${id}/expense/new`)}>
+          <span aria-hidden>+</span> Add expense
+        </a>
+      )}
 
       {settings && <SettingsSheet state={state} reload={reload} onClose={() => setSettings(false)} />}
     </>
@@ -187,6 +205,7 @@ function ExpenseRow({ e, me, name, groupId }) {
   const paid = e.payers.find((p) => p.m === me)?.a ?? 0;
   const share = e.shares.find((s) => s.m === me)?.a ?? 0;
   const effect = paid - share;
+  const adminView = me === ADMIN_MEMBER;
   const payers =
     e.payers.length === 1
       ? `${name(e.payers[0].m)} paid ${formatMoney(e.amount, e.currency)}`
@@ -202,7 +221,9 @@ function ExpenseRow({ e, me, name, groupId }) {
         <span className="row-sub">{payers}</span>
       </span>
       <span className="row-end">
-        {effect === 0 ? (
+        {adminView ? (
+          <Money amount={e.amount} currency={e.currency} tone="plain" />
+        ) : effect === 0 ? (
           <span className="muted small">{paid || share ? 'settled' : 'not involved'}</span>
         ) : (
           <>
@@ -563,6 +584,16 @@ export function describeActivity(a, name, obj) {
       return `${who} deleted “${a.desc}” (${money})`;
     case 'payment_add':
       return `${who} recorded: ${name(a.from)} paid ${obj(a.to)} ${money}`;
+    case 'note_add':
+      return `${who} added a note`;
+    case 'note_edit':
+      return `${who} edited a note`;
+    case 'note_delete':
+      return `${who} deleted a note`;
+    case 'note_pin':
+      return `${who} pinned a note`;
+    case 'note_unpin':
+      return `${who} unpinned a note`;
     case 'payment_delete':
       return `${who} deleted a payment: ${name(a.from)} → ${obj(a.to)} ${money}`;
     default:

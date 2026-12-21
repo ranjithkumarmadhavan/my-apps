@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { api } from '../lib/api';
 import { navigate } from '../lib/router';
 import { allocate, formatMoney, toMajorString, toMinor } from '../lib/money';
-import { useGroup } from '../lib/useGroup';
+import { people, useGroup } from '../lib/useGroup';
 import { Avatar, CATEGORY_LIST, ErrorText, Segmented, Spinner, TopBar, todayISO, useToast } from '../components/ui.jsx';
 import CurrencySelect from '../components/CurrencySelect.jsx';
 
@@ -65,7 +65,7 @@ function ExpenseForm({ state, existing, back }) {
   const [date, setDate] = useState(existing?.date ?? todayISO());
   const [category, setCategory] = useState(existing?.category ?? '');
   const [multiPay, setMultiPay] = useState(existing ? existing.payers.length > 1 : false);
-  const [payer, setPayer] = useState(existing?.payers[0]?.m ?? meId);
+  const [payer, setPayer] = useState(existing?.payers[0]?.m ?? (meId || members[0]?.id));
   const [paid, setPaid] = useState(() =>
     Object.fromEntries((existing?.payers ?? []).map((p) => [p.m, toMajorString(p.a, existing.currency)])),
   );
@@ -355,8 +355,8 @@ function ExpenseForm({ state, existing, back }) {
           </div>
           {existing && (
             <p className="muted small">
-              Added by {state.members.find((m) => m.id === existing.createdBy)?.name ?? 'someone'}
-              {existing.updatedAt !== existing.createdAt && ` · last edited by ${state.members.find((m) => m.id === existing.updatedBy)?.name ?? 'someone'}`}
+              Added by {people(state).name(existing.createdBy)}
+              {existing.updatedAt !== existing.createdAt && ` · last edited by ${people(state).name(existing.updatedBy)}`}
             </p>
           )}
         </form>

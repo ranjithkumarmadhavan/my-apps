@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { auth } from '../lib/api';
 import { navigate } from '../lib/router';
+import PasswordInput from '../components/PasswordInput.jsx';
 import { ErrorText } from '../components/ui.jsx';
 
 export default function ResetScreen({ token, onUser }) {
@@ -31,8 +32,7 @@ export default function ResetScreen({ token, onUser }) {
         </div>
         <label className="field">
           <span>New password</span>
-          <input
-            type="password"
+          <PasswordInput
             autoComplete="new-password"
             required
             minLength={8}

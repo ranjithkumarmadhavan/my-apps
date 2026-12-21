@@ -5,6 +5,7 @@ import { formatMoney } from '../lib/money';
 import { Avatar, ErrorText, NetSummary, Spinner, SyncNote, TopBar } from '../components/ui.jsx';
 import { cacheGet, cacheSet } from '../lib/offlineCache';
 import { InstallBanner } from '../components/AppBars.jsx';
+import { HomeTabs } from './AdminScreen.jsx';
 
 export default function GroupsScreen({ user }) {
   const [groups, setGroups] = useState(null);
@@ -55,6 +56,7 @@ export default function GroupsScreen({ user }) {
         }
       />
       <main className="wrap page">
+        {user.isAdmin && <HomeTabs value="groups" />}
         <h1 className="page-title">Hi {user.name.split(' ')[0]}</h1>
         <InstallBanner />
         <SyncNote offline={offline} syncedAt={syncedAt} />

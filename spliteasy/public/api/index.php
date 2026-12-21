@@ -18,6 +18,10 @@ const MAX_AMOUNT = 100000000000;
 const SPLIT_TYPES = ['equal', 'exact', 'shares', 'percent'];
 const CATEGORIES = ['food', 'travel', 'stay', 'shopping', 'fun', 'bills', 'other'];
 const ACTIVITY_LIMIT = 100;
+const NOTE_MAX = 2000;
+const NOTES_PER_GROUP = 200;
+const ADMIN_MEMBER = 0; // member id used for changes by the system admin, who is never a member
+const ADMIN_LIST_LIMIT = 200;
 
 const SPLITEASY_SCHEMA = [
     'CREATE TABLE IF NOT EXISTS se_groups (
@@ -102,6 +106,28 @@ const SPLITEASY_SCHEMA = [
         INDEX (group_id, id),
         FOREIGN KEY (group_id) REFERENCES se_groups(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
+    'CREATE TABLE IF NOT EXISTS se_notes (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        group_id INT UNSIGNED NOT NULL,
+        body TEXT NOT NULL,
+        pinned TINYINT(1) NOT NULL DEFAULT 0,
+        version INT UNSIGNED NOT NULL DEFAULT 1,
+        created_by INT UNSIGNED NOT NULL,
+        created_at INT NOT NULL,
+        updated_at INT NOT NULL,
+        INDEX (group_id),
+        FOREIGN KEY (group_id) REFERENCES se_groups(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
+    'CREATE TABLE IF NOT EXISTS se_note_mentions (
+        note_id INT UNSIGNED NOT NULL,
+        member_id INT UNSIGNED NOT NULL,
+        tagged_by INT UNSIGNED NOT NULL,
+        created_at INT NOT NULL,
+        seen_at INT NOT NULL DEFAULT 0,
+        PRIMARY KEY (note_id, member_id),
+        INDEX (member_id, seen_at),
+        FOREIGN KEY (note_id) REFERENCES se_notes(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB',
 ];
 
 $in = input();
@@ -171,7 +197,10 @@ function valid_emoji($e): string
     return $e !== '' && mb_strlen($e) <= 4 && strlen($e) <= 16 ? $e : '👥';
 }
 
-/** The caller's membership row in a group (locks the group row when $lock), or 404. */
+/**
+ * The group and the caller's member id in it (locks the group row when $lock), or 404.
+ * The system admin can open any group without joining it, as ADMIN_MEMBER.
+ */
 function membership(PDO $db, int $groupId, int $uid, bool $lock = false): array
 {
     $st = $db->prepare('SELECT * FROM se_groups WHERE id = ?' . ($lock ? ' FOR UPDATE' : ''));
@@ -180,8 +209,20 @@ function membership(PDO $db, int $groupId, int $uid, bool $lock = false): array
     $st = $db->prepare('SELECT id FROM se_members WHERE group_id = ? AND user_id = ? AND removed = 0');
     $st->execute([$groupId, $uid]);
     $memberId = $st->fetchColumn();
+    if ($group && !$memberId && is_admin($GLOBALS['user'])) return [$group, ADMIN_MEMBER];
     if (!$group || !$memberId) fail('Group not found', 404);
     return [$group, (int) $memberId];
+}
+
+function require_admin(array $user): void
+{
+    if (!is_admin($user)) fail('Unknown action'); // same answer as an action that doesn't exist
+}
+
+/** LIKE pattern for a search box value. */
+function like_pattern($q): string
+{
+    return '%' . addcslashes(clean_text($q, 60), '%_\\') . '%';
 }
 
 /** Member ids of a group (including removed ones, which old expenses may reference). */
@@ -287,6 +328,26 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
         'createdAt' => (int) $p['created_at'],
     ], $st->fetchAll());
 
+    $st = $db->prepare('SELECT * FROM se_notes WHERE group_id = ? ORDER BY pinned DESC, id DESC');
+    $st->execute([$gid]);
+    $noteRows = $st->fetchAll();
+    $st = $db->prepare('SELECT x.note_id, x.member_id FROM se_note_mentions x JOIN se_notes n ON n.id = x.note_id WHERE n.group_id = ? ORDER BY x.member_id');
+    $st->execute([$gid]);
+    $mentions = [];
+    foreach ($st->fetchAll() as $x) {
+        $mentions[(int) $x['note_id']][] = (int) $x['member_id'];
+    }
+    $notes = array_map(fn ($n) => [
+        'id' => (int) $n['id'],
+        'mentions' => $mentions[(int) $n['id']] ?? [],
+        'body' => $n['body'],
+        'pinned' => (bool) $n['pinned'],
+        'version' => (int) $n['version'],
+        'by' => (int) $n['created_by'],
+        'createdAt' => (int) $n['created_at'],
+        'updatedAt' => (int) $n['updated_at'],
+    ], $noteRows);
+
     $st = $db->prepare('SELECT * FROM se_activity WHERE group_id = ? ORDER BY id DESC LIMIT ' . ACTIVITY_LIMIT);
     $st->execute([$gid]);
     $activity = array_map(fn ($a) => [
@@ -311,8 +372,54 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
         'members' => $members,
         'expenses' => array_values($expenses),
         'payments' => $payments,
+        'notes' => $notes,
         'activity' => $activity,
     ];
+}
+
+/** Note text with its line breaks kept. */
+function note_body($value): string
+{
+    $s = trim(str_replace(["\r\n", "\r"], "\n", (string) $value));
+    if ($s === '') fail('Please write something');
+    if (mb_strlen($s) > NOTE_MAX) fail('Notes can be at most ' . NOTE_MAX . ' characters');
+    return $s;
+}
+
+function find_note(PDO $db, array $group, $id): array
+{
+    $st = $db->prepare('SELECT * FROM se_notes WHERE id = ? AND group_id = ?');
+    $st->execute([(int) $id, $group['id']]);
+    $note = $st->fetch();
+    if (!$note) fail('This note was deleted by someone else', 409);
+    return $note;
+}
+
+/** Notes are changed by whoever added them, the group's creator or the system admin. */
+function check_note_change(array $note, array $group, int $me, int $uid, $version): void
+{
+    if ((int) $note['created_by'] !== $me && (int) $group['owner_id'] !== $uid && $me !== ADMIN_MEMBER) {
+        fail('Only the person who added this note or the group creator can change it', 403);
+    }
+    if ((int) $note['version'] !== (int) $version) fail('Someone else just changed this note. Close it to see their version.', 409);
+}
+
+/**
+ * Sets who a note tags. People already tagged keep their seen state, so an edit only notifies the newly
+ * tagged; whoever does the tagging is never notified about themselves.
+ */
+function save_mentions(PDO $db, int $groupId, int $noteId, $ids, int $me): void
+{
+    $ids = array_values(array_unique(array_filter((array) $ids, 'is_int')));
+    $st = $db->prepare('SELECT member_id FROM se_note_mentions WHERE note_id = ?');
+    $st->execute([$noteId]);
+    $old = array_map('intval', $st->fetchAll(PDO::FETCH_COLUMN));
+    $del = $db->prepare('DELETE FROM se_note_mentions WHERE note_id = ? AND member_id = ?');
+    foreach (array_diff($old, $ids) as $m) $del->execute([$noteId, $m]);
+    $ins = $db->prepare('INSERT INTO se_note_mentions (note_id, member_id, tagged_by, created_at, seen_at) VALUES (?, ?, ?, ?, ?)');
+    foreach (array_diff(array_intersect($ids, member_ids($db, $groupId, true)), $old) as $m) {
+        $ins->execute([$noteId, $m, $me, time(), $m === $me ? time() : 0]);
+    }
 }
 
 /** Validates the payer/split lists of an expense against the group's members. */
@@ -569,6 +676,80 @@ switch ($action) {
         $db->commit();
         reply(['ok' => true]);
 
+    case 'save_note':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $gid = (int) $group['id'];
+        $body = note_body($in['body'] ?? '');
+        $id = (int) ($in['id'] ?? 0);
+        if ($id) {
+            check_note_change(find_note($db, $group, $id), $group, $me, $uid, $in['version'] ?? 0);
+            $db->prepare('UPDATE se_notes SET body = ?, version = version + 1, updated_at = ? WHERE id = ?')->execute([$body, time(), $id]);
+        } else {
+            $st = $db->prepare('SELECT COUNT(*) FROM se_notes WHERE group_id = ?');
+            $st->execute([$gid]);
+            if ((int) $st->fetchColumn() >= NOTES_PER_GROUP) fail('This group is full of notes. Delete some old ones first.');
+            $db->prepare('INSERT INTO se_notes (group_id, body, pinned, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+                ->execute([$gid, $body, empty($in['pinned']) ? 0 : 1, $me, time(), time()]);
+        }
+        $noteId = $id ?: (int) $db->lastInsertId();
+        save_mentions($db, $gid, $noteId, $in['mentions'] ?? [], $me);
+        log_activity($db, $gid, $me, ['type' => $id ? 'note_edit' : 'note_add']);
+        bump($db, $gid);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'pin_note':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $note = find_note($db, $group, $in['id'] ?? 0);
+        $pinned = empty($in['pinned']) ? 0 : 1;
+        if ((int) $note['pinned'] !== $pinned) {
+            $db->prepare('UPDATE se_notes SET pinned = ? WHERE id = ?')->execute([$pinned, $note['id']]);
+            log_activity($db, (int) $group['id'], $me, ['type' => $pinned ? 'note_pin' : 'note_unpin']);
+            bump($db, (int) $group['id']);
+        }
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'delete_note':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $note = find_note($db, $group, $in['id'] ?? 0);
+        check_note_change($note, $group, $me, $uid, $in['version'] ?? 0);
+        $db->prepare('DELETE FROM se_notes WHERE id = ?')->execute([$note['id']]);
+        log_activity($db, (int) $group['id'], $me, ['type' => 'note_delete']);
+        bump($db, (int) $group['id']);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'mentions':
+        // Notes that tag the caller and that they haven't looked at yet, newest first.
+        $st = $db->prepare('SELECT n.id, n.body, n.group_id, g.name AS group_name, g.emoji, COALESCE(u.name, b.name) AS by_name
+            FROM se_members m
+            JOIN se_note_mentions x ON x.member_id = m.id AND x.seen_at = 0
+            JOIN se_notes n ON n.id = x.note_id
+            JOIN se_groups g ON g.id = n.group_id
+            LEFT JOIN se_members b ON b.id = x.tagged_by
+            LEFT JOIN users u ON u.id = b.user_id
+            WHERE m.user_id = ? AND m.removed = 0 ORDER BY x.created_at DESC, n.id DESC LIMIT 20');
+        $st->execute([$uid]);
+        reply(['mentions' => array_map(fn ($x) => [
+            'noteId' => (int) $x['id'],
+            'groupId' => (int) $x['group_id'],
+            'groupName' => $x['group_name'],
+            'emoji' => $x['emoji'],
+            'by' => $x['by_name'] ?? 'System admin',
+            'text' => mb_substr($x['body'], 0, 100),
+        ], $st->fetchAll())]);
+
+    case 'seen_mentions':
+        $noteId = (int) ($in['noteId'] ?? 0); // 0 = every note in the group
+        $db->prepare('UPDATE se_note_mentions x JOIN se_members m ON m.id = x.member_id SET x.seen_at = ?
+            WHERE m.user_id = ? AND m.group_id = ? AND x.seen_at = 0 AND (? = 0 OR x.note_id = ?)')
+            ->execute([time(), $uid, (int) ($in['groupId'] ?? 0), $noteId, $noteId]);
+        reply(['ok' => true]);
+
     case 'invite_info':
         $st = $db->prepare('SELECT * FROM se_groups WHERE invite_token = ?');
         $st->execute([(string) ($in['token'] ?? '')]);
@@ -619,6 +800,77 @@ switch ($action) {
         bump($db, $gid);
         $db->commit();
         reply(['groupId' => $gid]);
+
+    // ---------- system admin dashboard ----------
+
+    case 'admin_overview':
+        require_admin($user);
+        $now = time();
+        $st = $db->prepare('SELECT COUNT(*) AS total, SUM(created_at >= ?) AS new_week, SUM(last_seen >= ?) AS now_active,
+            SUM(last_seen >= ?) AS day_active, SUM(last_seen >= ?) AS week_active FROM users');
+        $st->execute([$now - 7 * 86400, $now - 300, $now - 86400, $now - 7 * 86400]);
+        $u = $st->fetch();
+        $st = $db->prepare('SELECT COUNT(DISTINCT user_id) FROM sessions WHERE expires_at > ?');
+        $st->execute([$now]);
+        reply([
+            'accounts' => (int) $u['total'],
+            'newThisWeek' => (int) $u['new_week'],
+            'signedIn' => (int) $st->fetchColumn(),
+            'activeNow' => (int) $u['now_active'],
+            'activeDay' => (int) $u['day_active'],
+            'activeWeek' => (int) $u['week_active'],
+            'groups' => (int) $db->query('SELECT COUNT(*) FROM se_groups')->fetchColumn(),
+            'expenses' => (int) $db->query('SELECT COUNT(*) FROM se_expenses WHERE deleted = 0')->fetchColumn(),
+        ]);
+
+    case 'admin_groups':
+        require_admin($user);
+        $like = like_pattern($in['q'] ?? '');
+        $st = $db->prepare('SELECT g.id, g.name, g.emoji, g.created_at, g.updated_at, u.name AS owner,
+            (SELECT COUNT(*) FROM se_members m WHERE m.group_id = g.id AND m.removed = 0) AS members,
+            (SELECT COUNT(*) FROM se_expenses e WHERE e.group_id = g.id AND e.deleted = 0) AS expenses
+            FROM se_groups g LEFT JOIN users u ON u.id = g.owner_id
+            WHERE g.name LIKE ? OR u.name LIKE ? OR u.email LIKE ? ORDER BY g.updated_at DESC, g.id DESC LIMIT ' . ADMIN_LIST_LIMIT);
+        $st->execute([$like, $like, $like]);
+        $groups = [];
+        foreach ($st->fetchAll() as $g) {
+            $groups[(int) $g['id']] = [
+                'id' => (int) $g['id'],
+                'name' => $g['name'],
+                'emoji' => $g['emoji'],
+                'owner' => $g['owner'] ?? '',
+                'members' => (int) $g['members'],
+                'expenses' => (int) $g['expenses'],
+                'updatedAt' => (int) $g['updated_at'],
+                'totals' => [],
+            ];
+        }
+        if ($groups) {
+            $ids = implode(',', array_keys($groups)); // integers from our own table
+            foreach ($db->query("SELECT group_id, currency, SUM(amount) AS total FROM se_expenses WHERE deleted = 0 AND group_id IN ($ids) GROUP BY group_id, currency ORDER BY currency") as $t) {
+                $groups[(int) $t['group_id']]['totals'][] = ['currency' => $t['currency'], 'amount' => (int) $t['total']];
+            }
+        }
+        reply(['groups' => array_values($groups), 'limit' => ADMIN_LIST_LIMIT]);
+
+    case 'admin_users':
+        require_admin($user);
+        $like = like_pattern($in['q'] ?? '');
+        $st = $db->prepare('SELECT u.id, u.name, u.email, u.created_at, u.last_seen, u.google_sub IS NOT NULL AS google,
+            (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at > ?) AS devices,
+            (SELECT COUNT(*) FROM se_members m WHERE m.user_id = u.id AND m.removed = 0) AS member_of
+            FROM users u WHERE u.name LIKE ? OR u.email LIKE ? ORDER BY u.last_seen DESC, u.id DESC LIMIT ' . ADMIN_LIST_LIMIT);
+        $st->execute([time(), $like, $like]);
+        reply(['users' => array_map(fn ($u) => [
+            'id' => (int) $u['id'],
+            'name' => $u['name'],
+            'email' => $u['email'],
+            'createdAt' => (int) $u['created_at'],
+            'lastSeen' => (int) $u['last_seen'],
+            'google' => (bool) $u['google'],
+            'devices' => (int) $u['devices'],
+            'groups' => (int) $u['member_of'],
+        ], $st->fetchAll()), 'limit' => ADMIN_LIST_LIMIT]);
 
     default:
         fail('Unknown action');

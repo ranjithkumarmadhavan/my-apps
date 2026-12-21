@@ -14,6 +14,8 @@ header('X-Content-Type-Options: nosniff');
 
 const SESSION_COOKIE = 'apps_session';
 const SESSION_DAYS = 30;
+// SHA-256 of each system admin's lower-case email. Admin rights also need a proven address (is_admin).
+const ADMIN_EMAIL_HASHES = ['a23c7a701d5d6ee475ac1467fba0e59a33c82dfecb7ec4010a68dc9706e037b2'];
 
 function reply(array $data, int $status = 200): void
 {
@@ -127,9 +129,20 @@ const ACCOUNT_SCHEMA = [
         INDEX (ip, at),
         INDEX (email, at)
     ) ENGINE=InnoDB',
+    'ALTER TABLE users ADD COLUMN last_seen INT NOT NULL DEFAULT 0',
 ];
 
 // ---------- users & sessions ----------
+
+/**
+ * System admin: sees the dashboard and can open and edit any group. Sign-up doesn't verify emails, so
+ * the address must have been proven (Google sign-in or a completed password reset) before it counts.
+ */
+function is_admin(array $u): bool
+{
+    return (int) $u['email_verified'] === 1
+        && in_array(hash('sha256', strtolower($u['email'])), ADMIN_EMAIL_HASHES, true);
+}
 
 function user_view(array $u): array
 {
@@ -141,6 +154,7 @@ function user_view(array $u): array
         'currency' => $u['currency'],
         'hasPassword' => $u['password_hash'] !== null,
         'google' => $u['google_sub'] !== null,
+        'isAdmin' => is_admin($u),
     ];
 }
 
@@ -155,6 +169,10 @@ function current_user(PDO $db): ?array
     $user = $st->fetch();
     if (!$user) {
         return null;
+    }
+    // Last active time, for the admin dashboard. At most one write a minute per user.
+    if (time() - (int) $user['last_seen'] > 60) {
+        $db->prepare('UPDATE users SET last_seen = ? WHERE id = ?')->execute([time(), $user['id']]);
     }
     // Sliding expiry: renew once less than half the lifetime is left.
     if ((int) $user['session_expires'] - time() < SESSION_DAYS * 86400 / 2) {

@@ -3,6 +3,7 @@ import { auth } from './lib/api';
 import { match, useRoute } from './lib/router';
 import { Spinner } from './components/ui.jsx';
 import { StatusBars } from './components/AppBars.jsx';
+import MentionPopup from './components/MentionPopup.jsx';
 import { useOnline } from './lib/pwa';
 import { lastUser, rememberUser, setCacheOwner } from './lib/offlineCache';
 import AuthScreen from './screens/AuthScreen.jsx';
@@ -14,6 +15,7 @@ import ExpenseScreen from './screens/ExpenseScreen.jsx';
 import PaymentScreen from './screens/PaymentScreen.jsx';
 import JoinScreen from './screens/JoinScreen.jsx';
 import AccountScreen from './screens/AccountScreen.jsx';
+import AdminScreen from './screens/AdminScreen.jsx';
 
 export default function App() {
   return (
@@ -93,12 +95,22 @@ function Screens() {
   if (match('/reset', path)) return <ResetScreen token={query.get('token') ?? ''} onUser={setUser} />;
   if (!user) return <AuthScreen onUser={setUser} joining={path.startsWith('/join/')} />;
 
+  return (
+    <>
+      <MentionPopup key={user.id} path={path} tab={query.get('tab')} />
+      <SignedIn user={user} setUser={setUser} path={path} query={query} />
+    </>
+  );
+}
+
+function SignedIn({ user, setUser, path, query }) {
   let p;
   if ((p = match('/', path)) || (p = match('', path))) return <GroupsScreen user={user} />;
+  if (user.isAdmin && match('/admin', path)) return <AdminScreen tab={query.get('tab') ?? 'overview'} user={user} />;
   if ((p = match('/new', path))) return <NewGroupScreen user={user} />;
   if ((p = match('/account', path))) return <AccountScreen user={user} onUser={setUser} />;
   if ((p = match('/join/:token', path))) return <JoinScreen token={p.token} user={user} />;
-  if ((p = match('/g/:id', path))) return <GroupScreen id={Number(p.id)} tab={query.get('tab') ?? 'expenses'} user={user} />;
+  if ((p = match('/g/:id', path))) return <GroupScreen id={Number(p.id)} tab={query.get('tab') ?? 'expenses'} noteId={Number(query.get('note'))} user={user} />;
   if ((p = match('/g/:id/expense/new', path))) return <ExpenseScreen groupId={Number(p.id)} user={user} />;
   if ((p = match('/g/:id/expense/:eid', path))) {
     return <ExpenseScreen groupId={Number(p.id)} expenseId={Number(p.eid)} user={user} />;

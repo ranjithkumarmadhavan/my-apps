@@ -3,7 +3,9 @@
 //   /spliteasy/api/index.php -> spliteasy/public/api/index.php
 // Keep behaviour in sync with those files. Data resets when the dev server restarts.
 //
-// Seeded test account: demo@spliteasy.test / demo1234 (with a sample trip).
+// Seeded test accounts:
+//   demo@spliteasy.test / demo1234   system admin here, with a sample trip
+//   meera@spliteasy.test / meera1234 ordinary user, with her own group
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { allocate, MAX_AMOUNT } from '../src/lib/money.js';
 
@@ -11,6 +13,11 @@ const SESSION_COOKIE = 'apps_session';
 const SESSION_DAYS = 30;
 const CATEGORIES = ['food', 'travel', 'stay', 'shopping', 'fun', 'bills', 'other'];
 const ACTIVITY_LIMIT = 100;
+const NOTE_MAX = 2000;
+const NOTES_PER_GROUP = 200;
+const ADMIN_EMAILS = ['demo@spliteasy.test']; // the PHP has the real one
+const ADMIN_MEMBER = 0; // member id used for changes by the system admin, who is never a member
+const ADMIN_LIST_LIMIT = 200;
 
 class Fail extends Error {
   constructor(message, status = 400) {
@@ -66,17 +73,21 @@ const validAmount = (a) => {
 
 // ---------- data ----------
 const db = {
-  users: [], // { id, email, name, passwordHash, googleSub, emailVerified, upi, currency }
+  users: [], // { id, email, name, passwordHash, googleSub, emailVerified, upi, currency, createdAt, lastSeen }
   sessions: new Map(), // tokenHash -> { userId, expires }
   resets: new Map(), // tokenHash -> { userId, expires }
   groups: [], // { id, name, emoji, currency, rates, inviteToken, ownerId, version, seq, updatedAt }
   members: [], // { id, groupId, userId, name, upi, removed }
   expenses: [], // { id, groupId, desc, currency, amount, date, category, splitType, seq, version, payers, shares, createdBy, updatedBy, createdAt, updatedAt, deleted }
   payments: [], // { id, groupId, from, to, currency, amount, date, note, createdBy, createdAt, deleted }
+  notes: [], // { id, groupId, body, pinned, version, by, createdAt, updatedAt, tags: [{ m, by, at, seen }] }
   activity: [], // { id, groupId, by, at, ...data }
   ids: {},
 };
 const nextId = (k) => (db.ids[k] = (db.ids[k] ?? 0) + 1);
+
+// Needs a proven address, not just a matching one: sign-up doesn't verify emails.
+const isAdmin = (u) => u.emailVerified && ADMIN_EMAILS.includes(u.email);
 
 const userView = (u) => ({
   id: u.id,
@@ -86,6 +97,7 @@ const userView = (u) => ({
   currency: u.currency,
   hasPassword: u.passwordHash !== null,
   google: u.googleSub !== null,
+  isAdmin: isAdmin(u),
 });
 
 // ---------- auth (mirrors api/auth.php) ----------
@@ -121,7 +133,9 @@ function currentUser(ctx) {
   if (!t || !/^[a-f0-9]{64}$/.test(t)) return null;
   const s = db.sessions.get(sha(t));
   if (!s || s.expires <= now()) return null;
-  return db.users.find((u) => u.id === s.userId) ?? null;
+  const u = db.users.find((x) => x.id === s.userId) ?? null;
+  if (u) u.lastSeen = now();
+  return u;
 }
 
 function requireUser(ctx) {
@@ -157,6 +171,8 @@ async function auth(body, ctx) {
         emailVerified: false,
         upi: null,
         currency: cleanCurrency(body.currency) || 'INR',
+        createdAt: now(),
+        lastSeen: 0,
       };
       db.users.push(u);
       startSession(ctx, u.id);
@@ -200,6 +216,8 @@ async function auth(body, ctx) {
           emailVerified: true,
           upi: null,
           currency: 'INR',
+          createdAt: now(),
+          lastSeen: 0,
         };
         db.users.push(u);
       }
@@ -287,7 +305,7 @@ function spliteasyDeleteUser(user) {
       .sort((a, b) => a.id - b.id)[0];
     if (heir) g.ownerId = heir.userId;
     else {
-      for (const k of ['members', 'expenses', 'payments', 'activity']) db[k] = db[k].filter((x) => x.groupId !== g.id);
+      for (const k of ['members', 'expenses', 'payments', 'notes', 'activity']) db[k] = db[k].filter((x) => x.groupId !== g.id);
       db.groups = db.groups.filter((x) => x !== g);
     }
   }
@@ -301,6 +319,7 @@ function spliteasyDeleteUser(user) {
 function membership(groupId, uid) {
   const group = db.groups.find((g) => g.id === groupId);
   const me = group && db.members.find((m) => m.groupId === group.id && m.userId === uid && !m.removed);
+  if (group && !me && isAdmin(db.users.find((u) => u.id === uid))) return [group, ADMIN_MEMBER];
   if (!group || !me) fail('Group not found', 404);
   return [group, me.id];
 }
@@ -376,6 +395,10 @@ function groupState(group, meId, uid) {
       .filter((p) => p.groupId === gid && !p.deleted)
       .sort(byDateDesc)
       .map(({ groupId, deleted, ...p }) => p),
+    notes: db.notes
+      .filter((n) => n.groupId === gid)
+      .sort((a, b) => b.pinned - a.pinned || b.id - a.id)
+      .map(({ groupId, tags, ...n }) => ({ ...n, mentions: tags.map((t) => t.m).sort((a, b) => a - b) })),
     activity: db.activity
       .filter((a) => a.groupId === gid)
       .sort((a, b) => b.id - a.id)
@@ -392,6 +415,33 @@ function checkPeople(list, key, allowed, what) {
     seen.add(m);
     return { m, [key]: row[key] ?? null };
   });
+}
+
+function findNote(group, id) {
+  const note = db.notes.find((n) => n.id === Number(id) && n.groupId === group.id);
+  if (!note) fail('This note was deleted by someone else', 409);
+  return note;
+}
+
+/** Notes are changed by whoever added them, the group's creator or the system admin. */
+function checkNoteChange(note, group, me, uid, version) {
+  if (note.by !== me && group.ownerId !== uid && me !== ADMIN_MEMBER) {
+    fail('Only the person who added this note or the group creator can change it', 403);
+  }
+  if (note.version !== Number(version ?? 0)) fail('Someone else just changed this note. Close it to see their version.', 409);
+}
+
+/**
+ * Sets who a note tags. People already tagged keep their seen state, so an edit only notifies the newly
+ * tagged; whoever does the tagging is never notified about themselves.
+ */
+function saveMentions(note, ids, me) {
+  const active = memberIds(note.groupId, true);
+  const wanted = [...new Set(Array.isArray(ids) ? ids : [])];
+  note.tags = note.tags.filter((t) => wanted.includes(t.m));
+  for (const m of wanted) {
+    if (active.includes(m) && !note.tags.some((t) => t.m === m)) note.tags.push({ m, by: me, at: now(), seen: m === me });
+  }
 }
 
 function spliteasy(body, ctx) {
@@ -479,7 +529,7 @@ function spliteasy(body, ctx) {
     case 'delete_group': {
       const [group] = membership(Number(body.id), uid);
       if (group.ownerId !== uid) fail('Only the person who created the group can delete it', 403);
-      for (const k of ['members', 'expenses', 'payments', 'activity']) db[k] = db[k].filter((x) => x.groupId !== group.id);
+      for (const k of ['members', 'expenses', 'payments', 'notes', 'activity']) db[k] = db[k].filter((x) => x.groupId !== group.id);
       db.groups = db.groups.filter((g) => g !== group);
       return { ok: true };
     }
@@ -623,6 +673,79 @@ function spliteasy(body, ctx) {
       return { ok: true };
     }
 
+    case 'save_note': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const text = String(body.body ?? '').replace(/\r\n?/g, '\n').trim();
+      if (!text) fail('Please write something');
+      if ([...text].length > NOTE_MAX) fail(`Notes can be at most ${NOTE_MAX} characters`);
+      let note;
+      if (body.id) {
+        note = findNote(group, body.id);
+        checkNoteChange(note, group, me, uid, body.version);
+        Object.assign(note, { body: text, version: note.version + 1, updatedAt: now() });
+      } else {
+        if (db.notes.filter((n) => n.groupId === group.id).length >= NOTES_PER_GROUP) {
+          fail('This group is full of notes. Delete some old ones first.');
+        }
+        note = { id: nextId('notes'), groupId: group.id, body: text, pinned: !!body.pinned, version: 1, by: me, createdAt: now(), updatedAt: now(), tags: [] };
+        db.notes.push(note);
+      }
+      saveMentions(note, body.mentions, me);
+      logActivity(group.id, me, { type: body.id ? 'note_edit' : 'note_add' });
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'pin_note': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const note = findNote(group, body.id);
+      if (note.pinned !== !!body.pinned) {
+        note.pinned = !!body.pinned;
+        logActivity(group.id, me, { type: note.pinned ? 'note_pin' : 'note_unpin' });
+        bump(group);
+      }
+      return { ok: true };
+    }
+
+    case 'delete_note': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const note = findNote(group, body.id);
+      checkNoteChange(note, group, me, uid, body.version);
+      db.notes = db.notes.filter((n) => n !== note);
+      logActivity(group.id, me, { type: 'note_delete' });
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'mentions': {
+      const mine = new Set(db.members.filter((m) => m.userId === uid && !m.removed).map((m) => m.id));
+      const found = db.notes.flatMap((n) => n.tags.filter((t) => mine.has(t.m) && !t.seen).map((t) => ({ n, t })));
+      found.sort((a, b) => b.t.at - a.t.at || b.n.id - a.n.id);
+      return {
+        mentions: found.slice(0, 20).map(({ n, t }) => {
+          const g = db.groups.find((x) => x.id === n.groupId);
+          const by = db.members.find((m) => m.id === t.by);
+          return {
+            noteId: n.id,
+            groupId: g.id,
+            groupName: g.name,
+            emoji: g.emoji,
+            by: by ? memberView(by, 0).name : 'System admin',
+            text: [...n.body].slice(0, 100).join(''),
+          };
+        }),
+      };
+    }
+
+    case 'seen_mentions': {
+      const mine = db.members.filter((m) => m.userId === uid && m.groupId === Number(body.groupId)).map((m) => m.id);
+      for (const n of db.notes) {
+        if (body.noteId && n.id !== Number(body.noteId)) continue;
+        for (const t of n.tags) if (mine.includes(t.m)) t.seen = true;
+      }
+      return { ok: true };
+    }
+
     case 'invite_info': {
       const group = db.groups.find((g) => g.inviteToken === String(body.token ?? ''));
       if (!group) fail('This invite link is no longer valid. Ask for a new one.', 404);
@@ -662,6 +785,73 @@ function spliteasy(body, ctx) {
       return { groupId: group.id };
     }
 
+    // ---------- system admin dashboard ----------
+
+    case 'admin_overview': {
+      if (!isAdmin(user)) fail('Unknown action');
+      const seen = (secs) => db.users.filter((u) => u.lastSeen >= now() - secs).length;
+      return {
+        accounts: db.users.length,
+        newThisWeek: db.users.filter((u) => u.createdAt >= now() - 7 * 86400).length,
+        signedIn: new Set([...db.sessions.values()].filter((s) => s.expires > now()).map((s) => s.userId)).size,
+        activeNow: seen(300),
+        activeDay: seen(86400),
+        activeWeek: seen(7 * 86400),
+        groups: db.groups.length,
+        expenses: db.expenses.filter((e) => !e.deleted).length,
+      };
+    }
+
+    case 'admin_groups': {
+      if (!isAdmin(user)) fail('Unknown action');
+      const q = cleanText(body.q, 60).toLowerCase();
+      const groups = db.groups
+        .map((g) => {
+          const owner = db.users.find((u) => u.id === g.ownerId);
+          const expenses = db.expenses.filter((e) => e.groupId === g.id && !e.deleted);
+          const totals = {};
+          for (const e of expenses) totals[e.currency] = (totals[e.currency] ?? 0) + e.amount;
+          return {
+            match: [g.name, owner?.name, owner?.email].some((v) => (v ?? '').toLowerCase().includes(q)),
+            row: {
+              id: g.id,
+              name: g.name,
+              emoji: g.emoji,
+              owner: owner?.name ?? '',
+              members: memberIds(g.id, true).length,
+              expenses: expenses.length,
+              updatedAt: g.updatedAt,
+              totals: Object.keys(totals).sort().map((currency) => ({ currency, amount: totals[currency] })),
+            },
+          };
+        })
+        .filter((x) => x.match)
+        .map((x) => x.row)
+        .sort((a, b) => b.updatedAt - a.updatedAt || b.id - a.id)
+        .slice(0, ADMIN_LIST_LIMIT);
+      return { groups, limit: ADMIN_LIST_LIMIT };
+    }
+
+    case 'admin_users': {
+      if (!isAdmin(user)) fail('Unknown action');
+      const q = cleanText(body.q, 60).toLowerCase();
+      const users = db.users
+        .filter((u) => u.name.toLowerCase().includes(q) || u.email.includes(q))
+        .map((u) => ({
+          id: u.id,
+          name: u.name,
+          email: u.email,
+          createdAt: u.createdAt,
+          lastSeen: u.lastSeen,
+          google: u.googleSub !== null,
+          devices: [...db.sessions.values()].filter((s) => s.userId === u.id && s.expires > now()).length,
+          groups: db.members.filter((m) => m.userId === u.id && !m.removed).length,
+        }))
+        .sort((a, b) => b.lastSeen - a.lastSeen || b.id - a.id)
+        .slice(0, ADMIN_LIST_LIMIT);
+      return { users, limit: ADMIN_LIST_LIMIT };
+    }
+
     default:
       fail('Unknown action');
   }
@@ -686,6 +876,15 @@ function seed() {
   add('Seafood dinner', 640000, [{ m: karthik, a: 640000 }], [{ m: me, w: 2 }, { m: arun, w: 1 }, { m: priya, w: 1 }, { m: karthik, w: 2 }], { splitType: 'shares', date: '2026-10-02' });
   add('Scuba diving', 1200000, [{ m: me, a: 1200000 }], [{ m: me, w: 600000 }, { m: priya, w: 600000 }], { splitType: 'exact', category: 'fun', date: '2026-10-03' });
   spliteasy({ action: 'save_payment', groupId, from: arun, to: me, currency: 'INR', amount: 200000, date: '2026-10-04', note: 'Cash' }, ctx);
+  spliteasy({ action: 'save_note', groupId, body: 'Villa: 4 Palm Lane, Anjuna. Check-in after 2 pm.\nMap: https://maps.google.com/?q=Anjuna+Beach', pinned: true }, ctx);
+  spliteasy({ action: 'save_note', groupId, body: 'Scooter rental options: www.example.com/scooters. Carry your licence!' }, ctx);
+  db.users[0].emailVerified = true; // admin rights need a proven address
+
+  const other = { cookie: null, setCookie: (v) => (other.cookie = v) };
+  auth({ action: 'signup', name: 'Meera', email: 'meera@spliteasy.test', password: 'meera1234' }, other);
+  const flat = spliteasy({ action: 'create_group', name: 'Flat 12B', emoji: '🏠', currency: 'INR', guests: ['Divya'] }, other).groupId;
+  const [meera, divya] = memberIds(flat, true);
+  spliteasy({ action: 'save_expense', groupId: flat, desc: 'Electricity', currency: 'INR', amount: 184000, date: '2026-10-05', category: 'bills', splitType: 'equal', payers: [{ m: meera, a: 184000 }], split: [{ m: meera, w: 1 }, { m: divya, w: 1 }] }, other);
 }
 seed();
 

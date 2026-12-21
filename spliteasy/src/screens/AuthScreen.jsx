@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { auth } from '../lib/api';
 import { ErrorText, Segmented } from '../components/ui.jsx';
+import PasswordInput from '../components/PasswordInput.jsx';
 import GoogleButton from '../components/GoogleButton.jsx';
 
 export default function AuthScreen({ onUser, joining }) {
@@ -93,8 +94,7 @@ export default function AuthScreen({ onUser, joining }) {
               </label>
               <label className="field">
                 <span>Password</span>
-                <input
-                  type="password"
+                <PasswordInput
                   autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
                   required
                   minLength={mode === 'signup' ? 8 : undefined}

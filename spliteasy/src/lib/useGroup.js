@@ -7,6 +7,7 @@ import { api } from './api';
 import { cacheGet, cacheSet } from './offlineCache';
 
 const POLL_MS = 4000;
+export const ADMIN_MEMBER = 0; // "by" id of changes made by the system admin, who is never a member
 
 export function useGroup(id) {
   const [state, setState] = useState(null);
@@ -28,7 +29,8 @@ export function useGroup(id) {
           latest.current = d;
           setState(d);
         }
-        if (latest.current) cacheSet(key, latest.current);
+        // The admin's look into someone else's group (meId 0) isn't kept on the device.
+        if (latest.current && latest.current.meId !== ADMIN_MEMBER) cacheSet(key, latest.current);
         setSyncedAt(Date.now());
         setOffline(false);
         setError('');
@@ -73,6 +75,7 @@ export function useGroup(id) {
 export function people(state) {
   const byId = new Map(state.members.map((m) => [m.id, m]));
   const name = (id) => {
+    if (id === ADMIN_MEMBER) return 'System admin';
     const m = byId.get(id);
     if (!m) return 'Someone';
     return m.isMe ? 'You' : m.name;

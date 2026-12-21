@@ -388,6 +388,7 @@ hr {
 }
 
 input:not([type='checkbox']):not([type='radio']),
+textarea,
 select {
   width: 100%;
   min-height: 46px;
@@ -399,6 +400,7 @@ select {
 }
 
 input:focus,
+textarea:focus,
 select:focus {
   outline: none;
   border-color: var(--brand);
@@ -1284,4 +1286,219 @@ button.list-row:hover {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+/* ---------- system admin dashboard ---------- */
+.home-tabs {
+  margin-bottom: 16px;
+}
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.stat-card {
+  display: flex;
+  flex-direction: column;
+  padding: 14px 16px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+a.stat-card:hover {
+  border-color: var(--brand);
+}
+
+.stat-card strong {
+  font-size: 1.8rem;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+/* ---------- notes ---------- */
+textarea {
+  resize: vertical;
+}
+
+button.fab {
+  border: 0;
+}
+
+.notes {
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.note-card {
+  padding: 14px 16px 10px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.note-card.pinned {
+  border-color: var(--brand);
+}
+
+.note-body {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.note-body a {
+  color: var(--brand);
+  text-decoration: underline;
+}
+
+.note-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin-top: 8px;
+}
+
+.note-actions {
+  display: flex;
+  gap: 16px;
+  margin-left: auto;
+}
+
+.pinned-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--brand-soft);
+  font-size: 0.92rem;
+}
+
+.pinned-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- password box ---------- */
+.password-box {
+  position: relative;
+  display: block;
+}
+
+.password-box input:not([type='checkbox']) {
+  padding-right: 48px;
+}
+
+.password-box input::-ms-reveal {
+  display: none; /* Edge's own eye */
+}
+
+.password-box .icon-btn {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  color: var(--muted);
+}
+
+/* ---------- tags in notes ---------- */
+.tag-name {
+  color: var(--brand);
+  font-weight: 600;
+}
+
+.tag-name.me {
+  padding: 1px 4px;
+  border-radius: 6px;
+  background: var(--brand-soft);
+}
+
+.tag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+button.chip {
+  padding: 7px 12px;
+}
+
+button.chip.on {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  color: var(--brand);
+  font-weight: 600;
+}
+
+.note-card.target {
+  animation: note-flash 2.5s ease-out;
+}
+
+@keyframes note-flash {
+  0%,
+  40% {
+    background: var(--brand-soft);
+    box-shadow: 0 0 0 3px var(--brand);
+  }
+}
+
+.mention-popup {
+  position: fixed;
+  z-index: 40;
+  top: calc(8px + env(safe-area-inset-top));
+  left: 50%;
+  width: min(calc(100% - 24px), 520px);
+  display: flex;
+  align-items: center;
+  padding: 4px 6px 4px 4px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--brand);
+  box-shadow: 0 8px 30px rgb(0 0 0 / 0.22);
+  transform: translateX(-50%);
+  animation: mention-in 0.25s ease;
+}
+
+@keyframes mention-in {
+  from {
+    transform: translate(-50%, -8px);
+  }
+}
+
+.mention-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  text-align: left;
+}
+
+.mention-title {
+  font-size: 0.95rem;
+  line-height: 1.3;
 }
