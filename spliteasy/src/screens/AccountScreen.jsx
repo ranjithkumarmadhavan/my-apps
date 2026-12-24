@@ -5,6 +5,7 @@ import { Avatar, ErrorText, TopBar, useToast } from '../components/ui.jsx';
 import PasswordInput from '../components/PasswordInput.jsx';
 import CurrencySelect from '../components/CurrencySelect.jsx';
 import { InstallSection } from '../components/AppBars.jsx';
+import { WHATSAPP_HELP } from '../lib/phone';
 import NotificationsSection from './NotificationsSection.jsx';
 import { forgetPushOnSignOut } from '../lib/push';
 import { cacheClear } from '../lib/offlineCache';
@@ -12,7 +13,7 @@ import { flush, pendingCount, resetOutbox } from '../lib/outbox';
 
 export default function AccountScreen({ user, onUser }) {
   const toast = useToast();
-  const [form, setForm] = useState({ name: user.name, upi: user.upi, currency: user.currency });
+  const [form, setForm] = useState({ name: user.name, upi: user.upi, whatsapp: user.whatsapp ?? '', currency: user.currency });
   const [pw, setPw] = useState({ current: '', password: '' });
   const [error, setError] = useState('');
   const [pwError, setPwError] = useState('');
@@ -89,6 +90,13 @@ export default function AccountScreen({ user, onUser }) {
               onChange={(e) => setForm({ ...form, upi: e.target.value })}
             />
             <small className="muted">Friends see a GPay / PhonePe / CRED button to pay you when settling up.</small>
+          </label>
+          <label className="field">
+            <span>
+              WhatsApp number <span className="muted">(optional)</span>
+            </span>
+            <input type="tel" inputMode="tel" autoComplete="tel" placeholder="98765 43210" maxLength={24} value={form.whatsapp} onChange={(e) => setForm({ ...form, whatsapp: e.target.value })} />
+            <small className="muted">People in your groups can then send you reminders straight to your WhatsApp chat. {WHATSAPP_HELP}</small>
           </label>
           <label className="field">
             <span>Default currency for new groups</span>

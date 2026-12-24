@@ -83,6 +83,8 @@ function verify_google(string $credential): ?array
     return $ok ? $t : null;
 }
 
+const WHATSAPP_HELP = 'Please check the WhatsApp number: a 10-digit Indian mobile, or + and the country code for other countries';
+
 switch ($action) {
     case 'me':
         $user = current_user($db);
@@ -95,9 +97,12 @@ switch ($action) {
         if ($name === '') fail('Please enter your name');
         if ($email === '') fail('Please enter a valid email');
         if (!valid_password($password)) fail('Password must be at least 8 characters');
+        $whatsapp = clean_whatsapp($in['whatsapp'] ?? '');
+        if ($whatsapp === null) fail(WHATSAPP_HELP);
         if (find_user($db, 'email', $email)) fail('An account with this email already exists. Sign in instead.', 409);
-        $db->prepare('INSERT INTO users (email, name, password_hash, currency, created_at) VALUES (?, ?, ?, ?, ?)')
-            ->execute([$email, $name, password_hash($password, PASSWORD_DEFAULT), clean_currency($in['currency'] ?? '') ?: 'INR', time()]);
+        // They saw the optional number field here, so no pop-up later.
+        $db->prepare('INSERT INTO users (email, name, password_hash, currency, whatsapp, whatsapp_asked, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)')
+            ->execute([$email, $name, password_hash($password, PASSWORD_DEFAULT), clean_currency($in['currency'] ?? '') ?: 'INR', $whatsapp === '' ? null : $whatsapp, time()]);
         $id = (int) $db->lastInsertId();
         start_session($db, $id);
         reply(['user' => user_view(find_user($db, 'id', $id))]);
@@ -188,11 +193,21 @@ switch ($action) {
         $name = clean_text($in['name'] ?? $user['name'], 60);
         $upi = clean_upi($in['upi'] ?? ($user['upi'] ?? ''));
         $currency = clean_currency($in['currency'] ?? $user['currency']);
+        $whatsapp = clean_whatsapp($in['whatsapp'] ?? ($user['whatsapp'] ?? ''));
         if ($name === '') fail('Please enter your name');
         if ($upi === null) fail('That UPI ID doesn\'t look right (example: name@okaxis)');
+        if ($whatsapp === null) fail(WHATSAPP_HELP);
         if ($currency === '') fail('Unknown currency');
-        $db->prepare('UPDATE users SET name = ?, upi = ?, currency = ? WHERE id = ?')
-            ->execute([$name, $upi === '' ? null : $upi, $currency, $user['id']]);
+        $db->prepare('UPDATE users SET name = ?, upi = ?, currency = ?, whatsapp = ?, whatsapp_asked = 1 WHERE id = ?')
+            ->execute([$name, $upi === '' ? null : $upi, $currency, $whatsapp === '' ? null : $whatsapp, $user['id']]);
+        reply(['user' => user_view(find_user($db, 'id', (int) $user['id']))]);
+
+    case 'whatsapp':
+        // The one-time pop-up: save a number, or skip (never asked again; it can be added on the account page).
+        $user = require_user($db);
+        $whatsapp = empty($in['skip']) ? clean_whatsapp($in['whatsapp'] ?? '') : '';
+        if ($whatsapp === null) fail(WHATSAPP_HELP);
+        $db->prepare('UPDATE users SET whatsapp = ?, whatsapp_asked = 1 WHERE id = ?')->execute([$whatsapp === '' ? ($user['whatsapp'] ?? null) : $whatsapp, $user['id']]);
         reply(['user' => user_view(find_user($db, 'id', (int) $user['id']))]);
 
     case 'password':

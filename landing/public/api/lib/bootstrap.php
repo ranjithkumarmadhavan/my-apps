@@ -130,6 +130,8 @@ const ACCOUNT_SCHEMA = [
         INDEX (email, at)
     ) ENGINE=InnoDB',
     'ALTER TABLE users ADD COLUMN last_seen INT NOT NULL DEFAULT 0',
+    // optional WhatsApp number (E.164, e.g. +919876543210); asked once, then never again (2026-12)
+    'ALTER TABLE users ADD COLUMN whatsapp VARCHAR(16) NULL, ADD COLUMN whatsapp_asked TINYINT(1) NOT NULL DEFAULT 0',
 ];
 
 // ---------- users & sessions ----------
@@ -151,6 +153,9 @@ function user_view(array $u): array
         'name' => $u['name'],
         'email' => $u['email'],
         'upi' => $u['upi'] ?? '',
+        'whatsapp' => $u['whatsapp'] ?? '',
+        // Show the one-time "add your WhatsApp number" pop-up.
+        'askWhatsapp' => ($u['whatsapp'] ?? null) === null && (int) ($u['whatsapp_asked'] ?? 0) === 0,
         'currency' => $u['currency'],
         'hasPassword' => $u['password_hash'] !== null,
         'google' => $u['google_sub'] !== null,
@@ -259,6 +264,19 @@ function clean_currency($value): string
 }
 
 /** UPI IDs look like name@bank. Empty string clears it. Returns null when invalid. */
+/**
+ * A WhatsApp number as +<country code><number>. A 10-digit Indian mobile may be typed without +91.
+ * Returns '' for empty and null when it doesn't look like a phone number. Mirrored in spliteasy/src/lib/phone.js.
+ */
+function clean_whatsapp($value): ?string
+{
+    $v = preg_replace('/[\s().-]/', '', trim((string) $value));
+    if ($v === '') return '';
+    if (preg_match('/^0?([6-9]\d{9})$/', $v, $m)) return '+91' . $m[1];
+    if (preg_match('/^\+[1-9]\d{7,14}$/', $v)) return $v;
+    return null;
+}
+
 function clean_upi($value): ?string
 {
     $u = trim((string) $value);

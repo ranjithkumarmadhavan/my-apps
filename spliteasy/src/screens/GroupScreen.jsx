@@ -431,6 +431,7 @@ function BalancesTab({ state }) {
         upi: cur === 'INR' ? creditor?.upi : '',
         link: fullUrl(`/g/${state.group.id}?tab=balances`),
       }),
+      debtor?.whatsapp,
     );
   };
   // People who can get notifications are reminded on their phone; if that doesn't work, WhatsApp.

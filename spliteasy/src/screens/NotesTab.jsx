@@ -157,8 +157,12 @@ function NoteSheet({ members, groupId, note, onClose, onDone }) {
   const tagged = taggedIds(body, members);
   const typing = typingTag(body, caret);
   const others = members.filter((m) => !m.isMe);
-  const matches = typing ? others.filter((m) => m.name.toLowerCase().startsWith(typing.query)) : [];
-  const offered = matches.length ? matches : others; // while typing "@pr", just the names that fit
+  // "@all" first when there's more than one other person: it tags everyone in the group.
+  const allChip = others.length > 1 ? [{ id: 'all', name: 'all', label: '@all · Everyone' }] : [];
+  const choices = [...allChip, ...others];
+  const matches = typing ? choices.filter((m) => m.name.toLowerCase().startsWith(typing.query)) : [];
+  const offered = matches.length ? matches : choices; // while typing "@pr", just the names that fit
+  const taggedAll = others.length > 1 && others.every((m) => tagged.includes(m.id));
   const silent = others.filter((m) => !m.linked && tagged.includes(m.id));
 
   function tag(m) {
@@ -225,18 +229,18 @@ function NoteSheet({ members, groupId, note, onClose, onDone }) {
                 <button
                   key={m.id}
                   type="button"
-                  className={`chip ${tagged.includes(m.id) ? 'on' : ''}`}
+                  className={`chip ${(m.id === 'all' ? taggedAll : tagged.includes(m.id)) ? 'on' : ''}`}
                   onMouseDown={(e) => e.preventDefault() /* keep the keyboard open */}
                   onClick={() => tag(m)}
                 >
-                  @{m.name}
+                  {m.label ?? `@${m.name}`}
                 </button>
               ))}
             </div>
             <small className="muted">
               {silent.length
                 ? `${silent.map((m) => m.name).join(', ')} ${silent.length > 1 ? "don't" : "doesn't"} have an account yet, so they won't be notified until they join.`
-                : "Type @ or tap a name. They'll be told when they open the app."}
+                : "Type @ or tap a name (@all tags everyone). They get a notification if they've turned them on, and see it when they open the app."}
             </small>
           </div>
         )}

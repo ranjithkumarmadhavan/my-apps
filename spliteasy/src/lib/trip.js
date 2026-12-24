@@ -154,5 +154,6 @@ export function reminderText({ groupName, debtor, creditor, amount, currency, up
     .join('\n');
 }
 
-export const whatsappShare = (text) => `https://wa.me/?text=${encodeURIComponent(text)}`;
+/** WhatsApp with a message ready: straight to that person's chat when their number is known, else pick a chat. */
+export const whatsappShare = (text, number = '') => `https://wa.me/${number.replace(/\D/g, '')}?text=${encodeURIComponent(text)}`;
 export const mapsLink = (place) => `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(place)}`;

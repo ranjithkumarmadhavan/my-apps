@@ -30,6 +30,16 @@ export function whatsappHref(phone, groupCurrency) {
   return null;
 }
 
+/** Same rule as the server's clean_whatsapp: '' (empty), '+<digits>', or null when it doesn't look right. */
+export function cleanWhatsapp(value) {
+  const v = String(value ?? '').trim().replace(/[\s().-]/g, '');
+  if (!v) return '';
+  const m = /^0?([6-9]\d{9})$/.exec(v);
+  if (m) return `+91${m[1]}`;
+  return /^\+[1-9]\d{7,14}$/.test(v) ? v : null;
+}
+export const WHATSAPP_HELP = 'A 10-digit Indian mobile, or + and the country code for other countries.';
+
 // 10–15 digits, optionally starting with +country code, with single spaces or dashes between digits.
 const PHONE_IN_TEXT = /(?<![\w+])\+?\d(?:[ -]?\d){9,14}(?!\w)/g;
 

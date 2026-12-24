@@ -463,7 +463,7 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
         if (in_array('remind', $n['kinds'] === null ? PUSH_DEFAULT_KINDS : explode(',', $n['kinds']), true)) $nudge[(int) $n['user_id']] = true;
     }
     $muted = false;
-    $st = $db->prepare('SELECT m.id, m.user_id, m.removed, m.muted, COALESCE(u.name, m.name) AS name, COALESCE(u.upi, m.upi) AS upi
+    $st = $db->prepare('SELECT m.id, m.user_id, m.removed, m.muted, COALESCE(u.name, m.name) AS name, COALESCE(u.upi, m.upi) AS upi, u.whatsapp
         FROM se_members m LEFT JOIN users u ON u.id = m.user_id WHERE m.group_id = ? ORDER BY m.id');
     $st->execute([$gid]);
     $members = [];
@@ -473,6 +473,7 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
             'id' => (int) $m['id'],
             'name' => $m['name'],
             'upi' => $m['upi'] ?? '',
+            'whatsapp' => $m['whatsapp'] ?? '', // only people with an account who added one
             'linked' => $m['user_id'] !== null,
             'removed' => (bool) $m['removed'],
             'isMe' => (int) $m['id'] === $meId,
@@ -1263,7 +1264,8 @@ switch ($action) {
         $db->commit();
         if ($tagged) {
             $snippet = mb_strimwidth(preg_replace('/\s+/u', ' ', $body), 0, 120, '…');
-            push_notify($db, $group, $tagged, $me, 'tags', ['body' => member_name($db, $me) . " tagged you in a note: “{$snippet}”", 'url' => "/spliteasy/g/$gid?tab=notes&note=$noteId", 'tag' => "note-$noteId"]);
+            $who = preg_match('/(^|[^\p{L}\p{N}])@(all|everyone)(?![\p{L}\p{N}])/iu', $body) ? 'everyone' : 'you';
+            push_notify($db, $group, $tagged, $me, 'tags', ['body' => member_name($db, $me) . " tagged {$who} in a note: “{$snippet}”", 'url' => "/spliteasy/g/$gid?tab=notes&note=$noteId", 'tag' => "note-$noteId"]);
         }
         reply(['ok' => true]);
 

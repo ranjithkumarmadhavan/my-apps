@@ -5,7 +5,7 @@
 //
 // Seeded test accounts:
 //   demo@spliteasy.test / demo1234   system admin here, with a sample trip
-//   meera@spliteasy.test / meera1234 ordinary user, with her own group
+//   meera@spliteasy.test / meera1234 ordinary user, with her own group (sees the WhatsApp number pop-up)
 import { createCipheriv, createECDH, createHash, generateKeyPairSync, hkdfSync, randomBytes, scryptSync, sign, timingSafeEqual } from 'node:crypto';
 import { crc32, deflateSync } from 'node:zlib';
 import { allocate, formatMoney, MAX_AMOUNT } from '../src/lib/money.js';
@@ -127,11 +127,23 @@ const nextId = (k) => (db.ids[k] = (db.ids[k] ?? 0) + 1);
 // Needs a proven address, not just a matching one: sign-up doesn't verify emails.
 const isAdmin = (u) => u.emailVerified && ADMIN_EMAILS.includes(u.email);
 
+const WHATSAPP_HELP = 'Please check the WhatsApp number: a 10-digit Indian mobile, or + and the country code for other countries';
+/** Mirrors clean_whatsapp in landing/public/api/lib/bootstrap.php. */
+function cleanWhatsapp(value) {
+  const v = String(value ?? '').trim().replace(/[\s().-]/g, '');
+  if (!v) return '';
+  const m = /^0?([6-9]\d{9})$/.exec(v);
+  if (m) return `+91${m[1]}`;
+  return /^\+[1-9]\d{7,14}$/.test(v) ? v : null;
+}
+
 const userView = (u) => ({
   id: u.id,
   name: u.name,
   email: u.email,
   upi: u.upi ?? '',
+  whatsapp: u.whatsapp ?? '',
+  askWhatsapp: !u.whatsapp && !u.whatsappAsked,
   currency: u.currency,
   hasPassword: u.passwordHash !== null,
   google: u.googleSub !== null,
@@ -199,6 +211,8 @@ async function auth(body, ctx) {
       if (!name) fail('Please enter your name');
       if (!email) fail('Please enter a valid email');
       if (!validPassword(body.password)) fail('Password must be at least 8 characters');
+      const whatsapp = cleanWhatsapp(body.whatsapp);
+      if (whatsapp === null) fail(WHATSAPP_HELP);
       if (db.users.some((u) => u.email === email)) fail('An account with this email already exists. Sign in instead.', 409);
       const u = {
         id: nextId('users'),
@@ -208,6 +222,8 @@ async function auth(body, ctx) {
         googleSub: null,
         emailVerified: false,
         upi: null,
+        whatsapp: whatsapp || null,
+        whatsappAsked: true, // they saw the optional field at sign-up
         currency: cleanCurrency(body.currency) || 'INR',
         createdAt: now(),
         lastSeen: 0,
@@ -301,10 +317,20 @@ async function auth(body, ctx) {
       const name = cleanText(body.name ?? u.name, 60);
       const upi = cleanUpi(body.upi ?? u.upi ?? '');
       const currency = cleanCurrency(body.currency ?? u.currency);
+      const whatsapp = cleanWhatsapp(body.whatsapp ?? u.whatsapp ?? '');
       if (!name) fail('Please enter your name');
       if (upi === null) fail("That UPI ID doesn't look right (example: name@okaxis)");
+      if (whatsapp === null) fail(WHATSAPP_HELP);
       if (!currency) fail('Unknown currency');
-      Object.assign(u, { name, upi: upi || null, currency });
+      Object.assign(u, { name, upi: upi || null, currency, whatsapp: whatsapp || null, whatsappAsked: true });
+      return { user: userView(u) };
+    }
+
+    case 'whatsapp': {
+      const u = requireUser(ctx);
+      const whatsapp = body.skip ? '' : cleanWhatsapp(body.whatsapp);
+      if (whatsapp === null) fail(WHATSAPP_HELP);
+      Object.assign(u, { whatsapp: whatsapp || u.whatsapp || null, whatsappAsked: true });
       return { user: userView(u) };
     }
 
@@ -402,6 +428,7 @@ function memberView(m, meId) {
     id: m.id,
     name: u ? u.name : m.name,
     upi: (u ? u.upi : m.upi) ?? '',
+    whatsapp: u?.whatsapp ?? '',
     linked: !!u,
     removed: m.removed,
     isMe: m.id === meId,
@@ -1017,7 +1044,8 @@ function spliteasy(body, ctx) {
       if (tagged.length) {
         const flat = text.replace(/\s+/gu, ' ');
         const snippet = [...flat].length > 120 ? `${[...flat].slice(0, 119).join('')}…` : flat;
-        pushNotify(group, tagged, me, uid, 'tags', { body: `${memberName(me)} tagged you in a note: “${snippet}”`, url: `/spliteasy/g/${group.id}?tab=notes&note=${note.id}`, tag: `note-${note.id}` });
+        const who = /(^|[^\p{L}\p{N}])@(all|everyone)(?![\p{L}\p{N}])/iu.test(text) ? 'everyone' : 'you';
+        pushNotify(group, tagged, me, uid, 'tags', { body: `${memberName(me)} tagged ${who} in a note: “${snippet}”`, url: `/spliteasy/g/${group.id}?tab=notes&note=${note.id}`, tag: `note-${note.id}` });
       }
       return { ok: true };
     }
@@ -1706,6 +1734,8 @@ function seed() {
 
   const other = { cookie: null, setCookie: (v) => (other.cookie = v) };
   auth({ action: 'signup', name: 'Meera', email: 'meera@spliteasy.test', password: 'meera1234' }, other);
+  // Like an account made before the WhatsApp number existed: she gets the one-time pop-up.
+  db.users.find((u) => u.email === 'meera@spliteasy.test').whatsappAsked = false;
   const flat = spliteasy({ action: 'create_group', name: 'Flat 12B', emoji: '🏠', currency: 'INR', guests: ['Divya'] }, other).groupId;
   const [meera, divya] = memberIds(flat, true);
   spliteasy({ action: 'save_expense', groupId: flat, desc: 'Electricity', currency: 'INR', amount: 184000, date: '2026-10-05', category: 'bills', splitType: 'equal', payers: [{ m: meera, a: 184000 }], split: [{ m: meera, w: 1 }, { m: divya, w: 1 }] }, other);

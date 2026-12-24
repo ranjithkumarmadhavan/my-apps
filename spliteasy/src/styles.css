@@ -2835,3 +2835,6 @@ a.chip:hover {
   font-size: 22px;
   flex: none;
 }
+.form-actions.even {
+  grid-template-columns: 1fr 1fr;
+}

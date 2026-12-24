@@ -2,12 +2,17 @@
 
 const letter = /[\p{L}\p{N}]/u;
 
+/** "@all" (or "@everyone") tags everyone in the group. A member actually called "All" still wins. */
+export const ALL_WORDS = ['all', 'everyone'];
+
 /**
  * Splits text into strings and { tag, ids } pieces for every "@Name" of a given member. Longer names win
  * ("@Arun Kumar" over "@Arun"), and people who share a name are all tagged.
  */
 export function splitTags(text, members) {
-  const names = [...new Set(members.map((m) => m.name))].sort((a, b) => b.length - a.length);
+  const lowerNames = new Set(members.map((m) => m.name.toLowerCase()));
+  const everyone = ALL_WORDS.filter((w) => !lowerNames.has(w));
+  const names = [...new Set([...members.map((m) => m.name), ...everyone])].sort((a, b) => b.length - a.length);
   const lower = text.toLowerCase();
   const out = [];
   let last = 0;
@@ -21,7 +26,8 @@ export function splitTags(text, members) {
     if (name && !(at > 0 && letter.test(text[at - 1]))) {
       const end = at + 1 + name.length;
       if (at > last) out.push(text.slice(last, at));
-      out.push({ tag: text.slice(at, end), ids: members.filter((m) => m.name === name).map((m) => m.id) });
+      const all = everyone.includes(name);
+      out.push({ tag: text.slice(at, end), all, ids: members.filter((m) => all || m.name === name).map((m) => m.id) });
       last = end;
       at = text.indexOf('@', end);
     } else at = text.indexOf('@', at + 1);

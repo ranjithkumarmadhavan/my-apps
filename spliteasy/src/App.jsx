@@ -19,6 +19,7 @@ import JoinScreen from './screens/JoinScreen.jsx';
 import AccountScreen from './screens/AccountScreen.jsx';
 import AdminScreen from './screens/AdminScreen.jsx';
 import AddShortcut from './screens/AddShortcut.jsx';
+import WhatsAppPrompt from './screens/WhatsAppPrompt.jsx';
 
 export default function App() {
   return (
@@ -104,6 +105,7 @@ function Screens() {
     <>
       <MentionPopup key={user.id} path={path} tab={query.get('tab')} />
       <SignedIn user={user} setUser={setUser} path={path} query={query} />
+      {user.askWhatsapp && !fromCache && !match('/join/:token', path) && <WhatsAppPrompt onUser={setUser} />}
     </>
   );
 }

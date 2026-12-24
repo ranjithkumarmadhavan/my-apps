@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { WHATSAPP_HELP, cleanWhatsapp } from '../lib/phone';
 import { auth } from '../lib/api';
 import { ErrorText, Segmented } from '../components/ui.jsx';
 import PasswordInput from '../components/PasswordInput.jsx';
@@ -6,7 +7,7 @@ import GoogleButton from '../components/GoogleButton.jsx';
 
 export default function AuthScreen({ onUser, joining }) {
   const [mode, setMode] = useState('signin'); // signin | signup | forgot
-  const [form, setForm] = useState({ name: '', email: '', password: '' });
+  const [form, setForm] = useState({ name: '', email: '', password: '', whatsapp: '' });
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState(false);
@@ -21,7 +22,12 @@ export default function AuthScreen({ onUser, joining }) {
         await auth('forgot', { email: form.email, returnTo: import.meta.env.BASE_URL });
         setSent(true);
       } else {
-        const d = await auth(mode === 'signup' ? 'signup' : 'login', form);
+        if (mode === 'signup' && cleanWhatsapp(form.whatsapp) === null) {
+          setError(`Please check the WhatsApp number. ${WHATSAPP_HELP}`);
+          return;
+        }
+        const { whatsapp, ...login } = form;
+        const d = mode === 'signup' ? await auth('signup', form) : await auth('login', login);
         onUser(d.user);
       }
     } catch (err) {
@@ -103,6 +109,15 @@ export default function AuthScreen({ onUser, joining }) {
                 />
                 {mode === 'signup' && <small className="muted">At least 8 characters</small>}
               </label>
+              {mode === 'signup' && (
+                <label className="field">
+                  <span>
+                    WhatsApp number <span className="muted">(optional)</span>
+                  </span>
+                  <input type="tel" inputMode="tel" autoComplete="tel" placeholder="98765 43210" maxLength={24} value={form.whatsapp} onChange={set('whatsapp')} />
+                  <small className="muted">So friends can send you settle-up reminders on WhatsApp. {WHATSAPP_HELP}</small>
+                </label>
+              )}
               <ErrorText error={error} />
               <button className="btn primary" disabled={busy}>
                 {busy ? 'Please wait…' : mode === 'signup' ? 'Create account' : 'Sign in'}
