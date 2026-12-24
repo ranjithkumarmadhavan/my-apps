@@ -6,9 +6,9 @@
 // Seeded test accounts:
 //   demo@spliteasy.test / demo1234   system admin here, with a sample trip
 //   meera@spliteasy.test / meera1234 ordinary user, with her own group
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createECDH, createHash, generateKeyPairSync, hkdfSync, randomBytes, scryptSync, sign, timingSafeEqual } from 'node:crypto';
 import { crc32, deflateSync } from 'node:zlib';
-import { allocate, MAX_AMOUNT } from '../src/lib/money.js';
+import { allocate, formatMoney, MAX_AMOUNT } from '../src/lib/money.js';
 
 const SESSION_COOKIE = 'apps_session';
 const SESSION_DAYS = 30;
@@ -21,12 +21,26 @@ const CONTACT_KINDS = ['driver', 'hotel', 'guide', 'food', 'emergency', 'other']
 const IDEA_APPS = ['spliteasy', 'site', 'new', 'other'];
 const IDEA_STATUSES = ['new', 'planned', 'done'];
 const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick', 'docs']; // optional trip tools, per group
+// Features the system admin can switch off for everyone (mirrors SWITCHES / ACTION_SWITCH in index.php).
+const SWITCHES = ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push'];
+const ACTION_SWITCH = {
+  save_item: 'checklist', toggle_item: 'checklist', delete_item: 'checklist',
+  save_plan: 'plan', delete_plan: 'plan',
+  create_poll: 'polls', vote_poll: 'polls', close_poll: 'polls', delete_poll: 'polls',
+  save_doc: 'docs', delete_doc: 'docs', doc_file: 'docs',
+  remind: 'remind',
+  push_subscribe: 'push', push_test: 'push',
+};
 const CHECKLIST_MAX = 300;
 const PLAN_MAX = 300;
 const POLLS_MAX = 100;
 const DOCS_MAX = 50;
 const DOC_BYTES = 10485760; // 10 MB per file
 const DOC_KINDS = ['flight', 'stay', 'cab', 'train', 'entry', 'other'];
+const PUSH_KINDS = ['money', 'tags', 'remind', 'tickets', 'polls', 'items'];
+const PUSH_DEFAULT_KINDS = ['money', 'tags', 'remind', 'tickets'];
+const PUSH_HOSTS = ['fcm.googleapis.com', 'android.googleapis.com', 'updates.push.services.mozilla.com', 'web.push.apple.com', 'notify.windows.com'];
+const PUSH_SUBS_PER_USER = 10;
 const ADMIN_EMAILS = ['demo@spliteasy.test']; // the PHP has the real one
 const ADMIN_MEMBER = 0; // member id used for changes by the system admin, who is never a member
 const ADMIN_LIST_LIMIT = 200;
@@ -99,6 +113,11 @@ const db = {
   polls: [], // { id, groupId, question, options, multi, closed, by, createdAt, votes: [{ m, c }] }
   docs: [], // { id, groupId, title, kind, from, to, time, planId, private, file, mime, size, version, by, createdAt, updatedAt }
   files: new Map(), // stored name -> Buffer (the PHP keeps them in a folder outside the website)
+  switchesOff: new Set(), // features the system admin switched off for everyone
+  pushSubs: [], // { id, userId, endpoint, p256dh, auth, tz, createdAt }
+  pushPrefs: new Map(), // userId -> { kinds, morningSent }
+  pushReminds: new Map(), // `${groupId}:${from}:${to}` -> at
+  pushLog: [], // what would have been sent: { userId, endpoint, payload, at } (the PHP really sends it)
   ideas: [], // admin's idea board { id, body, app, priority, status, createdAt, updatedAt }
   activity: [], // { id, groupId, by, at, ...data }
   ids: {},
@@ -318,6 +337,8 @@ async function auth(body, ctx) {
 
 /** Mirrors spliteasy/public/api/on-account-delete.php. */
 function spliteasyDeleteUser(user) {
+  db.pushSubs = db.pushSubs.filter((x) => x.userId !== user.id); // the PHP's foreign keys do this
+  db.pushPrefs.delete(user.id);
   const mine = new Set(db.members.filter((m) => m.userId === user.id).map((m) => m.id));
   for (const d of db.docs.filter((x) => x.private && mine.has(x.by))) db.files.delete(d.file);
   db.docs = db.docs.filter((x) => !(x.private && mine.has(x.by)));
@@ -384,6 +405,7 @@ function memberView(m, meId) {
     linked: !!u,
     removed: m.removed,
     isMe: m.id === meId,
+    canNudge: !!u && !m.removed && !m.muted && switchOn('push') && switchOn('remind') && pushKinds(u.id).includes('remind') && db.pushSubs.some((s) => s.userId === u.id),
   };
 }
 
@@ -402,14 +424,16 @@ function groupState(group, meId, uid) {
       isOwner: group.ownerId === uid,
       version: group.version,
       seq: group.seq,
-      features: [...group.features],
+      features: groupFeatures(group),
       tripStart: group.tripStart,
       tripEnd: group.tripEnd,
       budget: structuredClone(group.budget),
       kittyHolder: group.kittyHolder,
       closedAt: group.closedAt,
+      muted: !!db.members.find((m) => m.id === meId)?.muted,
     },
     meId,
+    appOff: switchedOff(),
     members: db.members.filter((m) => m.groupId === gid).map((m) => memberView(m, meId)),
     expenses: db.expenses
       .filter((e) => e.groupId === gid && !e.deleted)
@@ -505,16 +529,127 @@ function cleanPhone(value, required) {
  * Sets who a note tags. People already tagged keep their seen state, so an edit only notifies the newly
  * tagged; whoever does the tagging is never notified about themselves.
  */
+/** Returns the member ids that are newly tagged. */
 function saveMentions(note, ids, me) {
   const active = memberIds(note.groupId, true);
   const wanted = [...new Set(Array.isArray(ids) ? ids : [])];
   note.tags = note.tags.filter((t) => wanted.includes(t.m));
+  const added = [];
   for (const m of wanted) {
-    if (active.includes(m) && !note.tags.some((t) => t.m === m)) note.tags.push({ m, by: me, at: now(), seen: m === me });
+    if (active.includes(m) && !note.tags.some((t) => t.m === m)) {
+      note.tags.push({ m, by: me, at: now(), seen: m === me });
+      added.push(m);
+    }
+  }
+  return added;
+}
+
+// ---------- notifications (mirrors spliteasy/public/api/push.php; "sending" only records them) ----------
+
+const b64u = (buf) => Buffer.from(buf).toString('base64url');
+const vapid = (() => {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const jwk = publicKey.export({ format: 'jwk' });
+  return { privateKey, public: Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x, 'base64url'), Buffer.from(jwk.y, 'base64url')]) };
+})();
+function pushEncrypt(plain, uaPublic, authSecret) {
+  const ecdh = createECDH('prime256v1');
+  const asPublic = ecdh.generateKeys();
+  const secret = ecdh.computeSecret(uaPublic);
+  const salt = randomBytes(16);
+  const ikm = Buffer.from(hkdfSync('sha256', secret, authSecret, Buffer.concat([Buffer.from('WebPush: info\0'), uaPublic, asPublic]), 32));
+  const cek = Buffer.from(hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0'), 16));
+  const nonce = Buffer.from(hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: nonce\0'), 12));
+  const c = createCipheriv('aes-128-gcm', cek, nonce);
+  const body = Buffer.concat([c.update(Buffer.concat([Buffer.from(plain), Buffer.from([2])])), c.final()]);
+  const size = Buffer.alloc(4);
+  size.writeUInt32BE(4096);
+  return Buffer.concat([salt, size, Buffer.from([65]), asPublic, body, c.getAuthTag()]);
+}
+function vapidHeader(endpoint, ttl = 43200) {
+  const head = b64u(JSON.stringify({ typ: 'JWT', alg: 'ES256' }));
+  const claims = b64u(JSON.stringify({ aud: new URL(endpoint).origin, exp: now() + ttl, sub: 'mailto:noreply@ranjithkumarmadhavan.com' }));
+  const sig = sign('sha256', Buffer.from(`${head}.${claims}`), { key: vapid.privateKey, dsaEncoding: 'ieee-p1363' });
+  return `vapid t=${head}.${claims}.${b64u(sig)}, k=${b64u(vapid.public)}`;
+}
+function pushEndpointOk(url) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'https:' || u.username || u.port) return false;
+  return PUSH_HOSTS.some((h) => u.hostname === h || u.hostname.endsWith(`.${h}`)) || u.hostname.endsWith('.push.apple.com');
+}
+const pushKinds = (userId) => db.pushPrefs.get(userId)?.kinds ?? PUSH_DEFAULT_KINDS;
+function pushQueue(userIds, kind, message) {
+  if (!switchOn('push')) return 0;
+  let count = 0;
+  for (const u of new Set(userIds)) {
+    if (!pushKinds(u).includes(kind)) continue;
+    for (const s of db.pushSubs.filter((x) => x.userId === u)) {
+      db.pushLog.push({ userId: u, endpoint: s.endpoint, kind, payload: message, at: now() });
+      count++;
+    }
+  }
+  return count;
+}
+function pushNotify(group, memberIdList, actor, actorUid, kind, message) {
+  let count = 0;
+  for (const m of db.members.filter((x) => x.groupId === group.id && memberIdList.includes(x.id) && x.id !== actor && !x.removed && !x.muted && x.userId && x.userId !== actorUid)) {
+    const msg = typeof message === 'function' ? message(m.id) : message;
+    if (!msg) continue;
+    count += pushQueue([m.userId], kind, { ...msg, tag: msg.tag ?? `g${group.id}`, title: msg.title ?? `${group.emoji} ${group.name}`.trim() });
+  }
+  return count;
+}
+function memberName(id) {
+  if (id === ADMIN_MEMBER) return 'System admin';
+  const m = db.members.find((x) => x.id === id);
+  if (!m) return 'Someone';
+  return m.userId ? db.users.find((u) => u.id === m.userId)?.name ?? m.name : m.name;
+}
+const money = (amount, cur) => formatMoney(amount, cur);
+/** 8 AM "tickets needed today" (the PHP runs this from cron.php). `force` skips the clock check for testing. */
+function pushMorning(force = false) {
+  const lastSub = new Map();
+  for (const s of db.pushSubs) lastSub.set(s.userId, s);
+  for (const [uid, s] of lastSub) {
+    if (!pushKinds(uid).includes('tickets')) continue;
+    const tz = s.tz || 'Asia/Kolkata';
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' }).formatToParts(new Date()).map((p) => [p.type, p.value]));
+    const hour = Number(parts.hour);
+    const day = `${parts.year}-${parts.month}-${parts.day}`;
+    if (!force && (hour < 8 || hour >= 12)) continue;
+    const prefs = db.pushPrefs.get(uid) ?? { kinds: [...pushKinds(uid)], morningSent: null };
+    if (prefs.morningSent === day) continue;
+    db.pushPrefs.set(uid, { ...prefs, morningSent: day });
+    for (const m of db.members.filter((x) => x.userId === uid && !x.removed && !x.muted)) {
+      const g = db.groups.find((x) => x.id === m.groupId);
+      if (!g || g.closedAt || !g.features.includes('docs')) continue;
+      const list = db.docs
+        .filter((d) => d.groupId === g.id && d.from && d.from <= day && d.to >= day && (!d.private || d.by === m.id))
+        .sort((a, b) => (a.time === '') - (b.time === '') || (a.time < b.time ? -1 : a.time > b.time ? 1 : a.id - b.id))
+        .slice(0, 6);
+      if (!list.length) continue;
+      pushQueue([uid], 'tickets', {
+        title: `🎫 Needed today · ${`${g.emoji} ${g.name}`.trim()}`,
+        body: list.map((d) => d.title + (d.time && d.from === day ? ` (${d.time})` : '')).join(', '),
+        url: `/spliteasy/g/${g.id}?tab=trip&view=docs`,
+        tag: `docs-${g.id}-${day}`,
+      });
+    }
   }
 }
 
-const groupFeatures = (g) => FEATURES.filter((f) => g.features.includes(f));
+const switchedOff = () => SWITCHES.filter((f) => db.switchesOff.has(f));
+const switchOn = (name) => !db.switchesOff.has(name);
+const requireSwitch = (name) => {
+  if (!switchOn(name)) fail('This feature is turned off for now.', 403);
+};
+/** The trip tools a group has turned on and that aren't switched off for everyone. */
+const groupFeatures = (g) => FEATURES.filter((f) => g.features.includes(f) && switchOn(f));
 const clientId = (v) => {
   const s = String(v ?? '').toLowerCase();
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(s) ? s : null;
@@ -576,6 +711,7 @@ function spliteasy(body, ctx) {
   const user = requireUser(ctx);
   const uid = user.id;
   const action = String(body.action ?? '');
+  if (ACTION_SWITCH[action]) requireSwitch(ACTION_SWITCH[action]);
 
   switch (action) {
     case 'groups': {
@@ -595,7 +731,7 @@ function spliteasy(body, ctx) {
           };
         })
         .sort((a, b) => b.updatedAt - a.updatedAt);
-      return { groups };
+      return { groups, appOff: switchedOff() };
     }
 
     case 'create_group': {
@@ -634,7 +770,7 @@ function spliteasy(body, ctx) {
 
     case 'group': {
       const [group, me] = membership(Number(body.id), uid);
-      if (body.since !== undefined && Number(body.since) === group.version) return { unchanged: true };
+      if (body.since !== undefined && Number(body.since) === group.version) return { unchanged: true, appOff: switchedOff() };
       return groupState(group, me, uid);
     }
 
@@ -730,6 +866,7 @@ function spliteasy(body, ctx) {
       if (!desc) fail('Please add a description');
       if (!currency) fail('Unknown currency');
       const kitty = !!body.kitty;
+      if (kitty) requireSwitch('kitty');
 
       const id = Number(body.id ?? 0);
       const cid = id ? null : clientId(body.clientId);
@@ -780,6 +917,17 @@ function spliteasy(body, ctx) {
       }
       logActivity(gid, me, { type: existing ? 'expense_edit' : 'expense_add', desc, currency, amount });
       bump(group);
+      if (!existing) {
+        const paid = Object.fromEntries(payers.map((p) => [p.m, p.a]));
+        const owe = Object.fromEntries(shares.filter((x) => x.a > 0).map((x) => [x.m, x.a]));
+        const who = memberName(me);
+        pushNotify(group, [...payers.map((p) => p.m), ...Object.keys(owe).map(Number)], me, uid, 'money', (m) => {
+          const parts = [];
+          if (owe[m]) parts.push(`your share ${money(owe[m], currency)}`);
+          if (paid[m] && !kitty) parts.push(`you paid ${money(paid[m], currency)}`);
+          return { body: `${who} added “${desc}” ${money(amount, currency)}${kitty ? ' from the kitty' : ''}${parts.length ? ` · ${parts.join(' · ')}` : ''}`, url: `/spliteasy/g/${gid}` };
+        });
+      }
       return { expenseId: eid };
     }
 
@@ -803,6 +951,7 @@ function spliteasy(body, ctx) {
       }
       const kind = String(body.kind ?? '');
       if (!['', 'kitty_in'].includes(kind)) fail('Unknown kind of payment');
+      if (kind === 'kitty_in') requireSwitch('kitty');
       const active = memberIds(group.id, true);
       const { from, to } = body;
       // Money into the kitty goes to its holder, who may also be putting in their own share.
@@ -822,6 +971,16 @@ function spliteasy(body, ctx) {
       db.payments.push(p);
       logActivity(group.id, me, { type: 'payment_add', kind, from, to, currency, amount });
       bump(group);
+      const [who, fromName, toName, amt] = [memberName(me), memberName(from), memberName(to), money(amount, currency)];
+      pushNotify(group, [from, to], me, uid, 'money', (m) => {
+        const url = `/spliteasy/g/${group.id}?tab=balances`;
+        if (kind === 'kitty_in') {
+          if (m === to && m !== from) return { body: `${fromName} put ${amt} in the kitty`, url };
+          return m === from ? { body: `${who} recorded ${amt} from you into the kitty`, url } : null;
+        }
+        if (m === to) return { body: me === from ? `${fromName} paid you ${amt}` : `${who} recorded that ${fromName} paid you ${amt}`, url };
+        return { body: me === to ? `${toName} recorded that you paid them ${amt}` : `${who} recorded that you paid ${toName} ${amt}`, url };
+      });
       return { paymentId: p.id };
     }
 
@@ -852,9 +1011,14 @@ function spliteasy(body, ctx) {
         note = { id: nextId('notes'), groupId: group.id, body: text, pinned: !!body.pinned, version: 1, by: me, createdAt: now(), updatedAt: now(), tags: [] };
         db.notes.push(note);
       }
-      saveMentions(note, body.mentions, me);
+      const tagged = saveMentions(note, body.mentions, me);
       logActivity(group.id, me, { type: body.id ? 'note_edit' : 'note_add' });
       bump(group);
+      if (tagged.length) {
+        const flat = text.replace(/\s+/gu, ' ');
+        const snippet = [...flat].length > 120 ? `${[...flat].slice(0, 119).join('')}…` : flat;
+        pushNotify(group, tagged, me, uid, 'tags', { body: `${memberName(me)} tagged you in a note: “${snippet}”`, url: `/spliteasy/g/${group.id}?tab=notes&note=${note.id}`, tag: `note-${note.id}` });
+      }
       return { ok: true };
     }
 
@@ -918,7 +1082,9 @@ function spliteasy(body, ctx) {
       const [group, me] = membership(Number(body.groupId), uid);
       const gid = group.id;
       const before = groupFeatures(group);
-      const features = 'features' in body ? FEATURES.filter((f) => (Array.isArray(body.features) ? body.features : []).includes(f)) : before;
+      const features = 'features' in body ? FEATURES.filter((f) => switchOn(f) && (Array.isArray(body.features) ? body.features : []).includes(f)) : before;
+      // Tools switched off for everyone keep this group's own choice for when they come back.
+      const kept = group.features.filter((f) => FEATURES.includes(f) && !switchOn(f));
       const start = 'tripStart' in body ? optionalDate(body.tripStart) : group.tripStart;
       const end = 'tripEnd' in body ? optionalDate(body.tripEnd) : group.tripEnd;
       if (start && end && end < start) fail("The trip can't end before it starts");
@@ -935,11 +1101,13 @@ function spliteasy(body, ctx) {
           if (v > 0) cats[c] = v;
         }
         budget = { total, cats };
+        if (JSON.stringify(budget) !== JSON.stringify(group.budget)) requireSwitch('budget');
       }
       const holder = group.kittyHolder;
       let newHolder = holder;
       if ('kittyHolder' in body && body.kittyHolder !== holder) {
         const h = body.kittyHolder;
+        requireSwitch('kitty');
         if (!Number.isInteger(h) || !memberIds(gid, true).includes(h)) fail('Please choose who holds the kitty');
         newHolder = h;
         const left = holder === null ? 0 : kittyLeft(group);
@@ -952,7 +1120,7 @@ function spliteasy(body, ctx) {
       const on = features.filter((f) => !before.includes(f));
       const off = before.filter((f) => !features.includes(f));
       const changed = on.length || off.length || start !== group.tripStart || end !== group.tripEnd || JSON.stringify(budget) !== JSON.stringify(group.budget);
-      Object.assign(group, { features, tripStart: start, tripEnd: end, budget, kittyHolder: newHolder });
+      Object.assign(group, { features: [...features, ...kept], tripStart: start, tripEnd: end, budget, kittyHolder: newHolder });
       if (changed) {
         logActivity(gid, me, { type: 'trip_tools', on, off });
       }
@@ -962,6 +1130,7 @@ function spliteasy(body, ctx) {
 
     case 'close_group': {
       const [group, me] = membership(Number(body.id), uid);
+      if (body.closed) requireSwitch('close');
       group.closedAt = body.closed ? now() : 0;
       logActivity(group.id, me, { type: body.closed ? 'trip_close' : 'trip_reopen' });
       bump(group);
@@ -976,13 +1145,19 @@ function spliteasy(body, ctx) {
       const assignee = body.assignee ?? null;
       if (assignee !== null && (!Number.isInteger(assignee) || !memberIds(group.id, true).includes(assignee))) fail("Please choose who it's for");
       const id = Number(body.id ?? 0);
+      let before = null;
       if (id) {
-        Object.assign(findRow('checklist', group, id, 'This item was deleted by someone else'), { text, kind, assignee, updatedAt: now() });
+        const row = findRow('checklist', group, id, 'This item was deleted by someone else');
+        before = { ...row };
+        Object.assign(row, { text, kind, assignee, updatedAt: now() });
       } else {
         if (db.checklist.filter((c) => c.groupId === group.id).length >= CHECKLIST_MAX) fail('The checklist is full. Delete some done items first.');
         db.checklist.push({ id: nextId('checklist'), groupId: group.id, text, kind, assignee, done: false, doneBy: null, by: me, createdAt: now(), updatedAt: now() });
       }
       bump(group);
+      if (assignee !== null && (!before || before.assignee !== assignee)) {
+        pushNotify(group, [assignee], me, uid, 'items', { body: `${memberName(me)} put “${text}” on the checklist for you`, url: `/spliteasy/g/${group.id}?tab=trip&view=checklist` });
+      }
       return { ok: true };
     }
 
@@ -1051,6 +1226,7 @@ function spliteasy(body, ctx) {
       db.polls.push({ id: nextId('polls'), groupId: group.id, question, options, multi: !!body.multi, closed: false, by: me, createdAt: now(), votes: [] });
       logActivity(group.id, me, { type: 'poll_add', question });
       bump(group);
+      pushNotify(group, memberIds(group.id, true), me, uid, 'polls', { body: `${memberName(me)} asked: “${question}” Tap to vote.`, url: `/spliteasy/g/${group.id}?tab=trip&view=polls` });
       return { ok: true };
     }
 
@@ -1085,6 +1261,100 @@ function spliteasy(body, ctx) {
       bump(group);
       return { ok: true };
     }
+
+    case 'push_config': {
+      const here = !!body.endpoint && db.pushSubs.some((x) => x.endpoint === body.endpoint && x.userId === uid);
+      return { key: b64u(vapid.public), kinds: pushKinds(uid), thisDevice: here, off: !switchOn('push') };
+    }
+
+    case 'push_subscribe': {
+      const endpoint = String(body.endpoint ?? '');
+      const p256dh = Buffer.from(String(body.keys?.p256dh ?? ''), 'base64url');
+      const auth = Buffer.from(String(body.keys?.auth ?? ''), 'base64url');
+      if (endpoint.length > 1000 || !pushEndpointOk(endpoint)) fail("This browser's notification service isn't supported");
+      let pointOk = p256dh.length === 65 && p256dh[0] === 4 && auth.length === 16;
+      if (pointOk) {
+        try {
+          const e = createECDH('prime256v1');
+          e.generateKeys();
+          e.computeSecret(p256dh);
+        } catch {
+          pointOk = false;
+        }
+      }
+      if (!pointOk) fail('Please check the notification keys');
+      let tz = String(body.tz ?? '');
+      try {
+        if (!tz || !Intl.supportedValuesOf('timeZone').includes(tz)) tz = '';
+      } catch {
+        tz = '';
+      }
+      const existing = db.pushSubs.find((x) => x.endpoint === endpoint);
+      const fields = { userId: uid, p256dh: b64u(p256dh), auth: b64u(auth), tz: tz || existing?.tz || '' };
+      if (existing) Object.assign(existing, fields);
+      else db.pushSubs.push({ id: nextId('pushSubs'), endpoint, createdAt: now(), ...fields });
+      const mine = db.pushSubs.filter((x) => x.userId === uid).sort((a, b) => b.id - a.id);
+      const drop = new Set(mine.slice(PUSH_SUBS_PER_USER));
+      db.pushSubs = db.pushSubs.filter((x) => !drop.has(x));
+      return { ok: true };
+    }
+
+    case 'push_unsubscribe':
+      db.pushSubs = db.pushSubs.filter((x) => !(x.endpoint === String(body.endpoint ?? '') && x.userId === uid));
+      return { ok: true };
+
+    case 'push_prefs': {
+      const want = Array.isArray(body.kinds) ? body.kinds : [];
+      const kinds = PUSH_KINDS.filter((k) => want.includes(k));
+      db.pushPrefs.set(uid, { morningSent: null, ...db.pushPrefs.get(uid), kinds });
+      return { kinds };
+    }
+
+    case 'push_test': {
+      const subs = db.pushSubs.filter((x) => x.userId === uid);
+      if (!subs.length) fail('Turn on notifications on this device first');
+      for (const s of subs) db.pushLog.push({ userId: uid, endpoint: s.endpoint, kind: 'test', payload: { title: '🔔 SplitEasy', body: "Notifications are working. You'll hear about expenses and payments with you, tags and reminders.", url: '/spliteasy/account', tag: 'test' }, at: now() });
+      return { sent: subs.length };
+    }
+
+    case 'push_selftest': {
+      const p256dh = Buffer.from(String(body.p256dh ?? ''), 'base64url');
+      const auth = Buffer.from(String(body.auth ?? ''), 'base64url');
+      if (p256dh.length !== 65 || auth.length !== 16) fail('Bad keys');
+      return { body: b64u(pushEncrypt('SplitEasy push self-test ✓', p256dh, auth)), authorization: vapidHeader('https://selftest.invalid/x', 60) };
+    }
+
+    case 'mute_group': {
+      const [, me] = membership(Number(body.groupId), uid);
+      if (me === ADMIN_MEMBER) fail("You're not a member of this group");
+      db.members.find((m) => m.id === me).muted = !!body.muted;
+      return { ok: true };
+    }
+
+    case 'remind': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const to = body.to;
+      if (!Number.isInteger(to) || to === me || !memberIds(group.id, true).includes(to)) fail('Please choose who to remind');
+      const currency = cleanCurrency(body.currency);
+      if (!currency) fail('Unknown currency');
+      const amount = validAmount(body.amount);
+      const key = `${group.id}:${me}:${to}`;
+      if ((db.pushReminds.get(key) ?? 0) > now() - 6 * 3600) fail(`You sent ${memberName(to)} a reminder in the last few hours. Give them a little time.`, 429);
+      const sent = pushNotify(group, [to], me, uid, 'remind', {
+        body: `${memberName(me)} sent a friendly reminder: you owe them ${money(amount, currency)}. Tap to settle up.`,
+        url: `/spliteasy/g/${group.id}?tab=balances`,
+        tag: `remind-${group.id}-${me}`,
+      });
+      if (sent) db.pushReminds.set(key, now());
+      return { sent: sent > 0 };
+    }
+
+    // dev only: what would have been sent to the signed-in user, and running the 8 AM job now
+    case 'dev_push_log':
+      return { log: db.pushLog.filter((x) => x.userId === uid) };
+    case 'dev_push_morning':
+      pushMorning(true);
+      return { ok: true };
 
     case 'save_doc': {
       const [group, me] = membership(Number(body.groupId), uid);
@@ -1251,6 +1521,19 @@ function spliteasy(body, ctx) {
         .sort((a, b) => b.updatedAt - a.updatedAt || b.id - a.id)
         .slice(0, ADMIN_LIST_LIMIT);
       return { groups, limit: ADMIN_LIST_LIMIT };
+    }
+
+    case 'admin_switches':
+      if (!isAdmin(user)) fail('Unknown action');
+      return { off: switchedOff() };
+
+    case 'admin_set_switch': {
+      if (!isAdmin(user)) fail('Unknown action');
+      const name = String(body.name ?? '');
+      if (!SWITCHES.includes(name)) fail('Unknown feature');
+      if (body.on) db.switchesOff.delete(name);
+      else db.switchesOff.add(name);
+      return { off: switchedOff() };
     }
 
     case 'admin_users': {

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import { linkProps, navigate } from '../lib/router';
 import { formatMoney } from '../lib/money';
+import { SWITCHES, setSwitchesOff } from '../lib/switches';
 import { Avatar, ErrorText, Segmented, Sheet, Spinner, TopBar, useToast } from '../components/ui.jsx';
 
 // System admin dashboard. Only reachable when the server says user.isAdmin, and every admin_* action
@@ -12,6 +13,7 @@ const TABS = [
   { value: 'groups', label: 'Groups' },
   { value: 'people', label: 'People' },
   { value: 'ideas', label: 'Ideas' },
+  { value: 'features', label: 'Features' },
 ];
 
 /** "My groups | Dashboard" switch at the top of the admin's home page. */
@@ -45,7 +47,17 @@ export default function AdminScreen({ tab, user }) {
         <HomeTabs value="admin" />
         <h1 className="page-title">Dashboard</h1>
         <Segmented label="Dashboard sections" value={tab} options={TABS} onChange={(t) => navigate(`/admin?tab=${t}`, { replace: true })} />
-        {tab === 'groups' ? <GroupsList /> : tab === 'people' ? <PeopleList /> : tab === 'ideas' ? <IdeasBoard /> : <Overview />}
+        {tab === 'groups' ? (
+          <GroupsList />
+        ) : tab === 'people' ? (
+          <PeopleList />
+        ) : tab === 'ideas' ? (
+          <IdeasBoard />
+        ) : tab === 'features' ? (
+          <FeatureSwitches />
+        ) : (
+          <Overview />
+        )}
       </main>
     </>
   );
@@ -448,5 +460,66 @@ function IdeaSheet({ idea, save, reload, onClose }) {
         </button>
       </form>
     </Sheet>
+  );
+}
+
+/** Switch features off (and back on) for every user. Nothing is deleted while a feature is off. */
+function FeatureSwitches() {
+  const toast = useToast();
+  const [off, setOff] = useState(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState('');
+  useEffect(() => {
+    api('admin_switches')
+      .then((d) => setOff(d.off))
+      .catch((e) => setError(e.message));
+  }, []);
+
+  async function flip(f) {
+    const turnOn = off.includes(f.id);
+    if (!turnOn && !window.confirm(`Turn off "${f.label}" for everyone? It disappears from the app for all users until you turn it back on. Nothing is deleted.`)) return;
+    setBusy(f.id);
+    try {
+      const d = await api('admin_set_switch', { name: f.id, on: turnOn });
+      setOff(d.off);
+      setSwitchesOff(d.off);
+      toast(`${f.label} is ${turnOn ? 'on' : 'off'} for everyone`);
+    } catch (e) {
+      toast(e.message, 'err');
+    }
+    setBusy('');
+  }
+
+  if (error) return <ErrorText error={error} />;
+  if (!off) return <Spinner />;
+  const groups = [...new Set(SWITCHES.map((f) => f.group))];
+  return (
+    <div className="stack">
+      <p className="muted small">
+        Turn a feature off to hide it for every user, including you. Its data is kept, and turning it back on brings it back
+        as it was (for trip tools, each group's own choice too). {off.length ? `${off.length} off right now.` : 'Everything is on.'}
+      </p>
+      {groups.map((g) => (
+        <section key={g} className="stack">
+          <h3 className="sub-head">{g}</h3>
+          <ul className="tool-list">
+            {SWITCHES.filter((f) => f.group === g).map((f) => (
+              <li key={f.id}>
+                <label className="tool-row">
+                  <span className="tool-emoji" aria-hidden>
+                    {f.emoji}
+                  </span>
+                  <span className="row-main">
+                    <span className="row-title">{f.label}</span>
+                    <span className="row-sub">{off.includes(f.id) ? 'Off for everyone' : f.blurb || 'On'}</span>
+                  </span>
+                  <input type="checkbox" className="switch" checked={!off.includes(f.id)} disabled={busy === f.id} onChange={() => flip(f)} />
+                </label>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </div>
   );
 }

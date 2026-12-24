@@ -3,6 +3,7 @@
 // worked out on the device from the group state, so it also works offline.
 import { fractionDigits, formatMoney } from './money.js';
 import { isPersonal } from './insights.js';
+import { isOn } from './switches';
 
 export const TOOLS = [
   { id: 'budget', emoji: '🎯', label: 'Budget', blurb: "Set a limit and see what's left, and what you can spend today" },
@@ -15,7 +16,7 @@ export const TOOLS = [
 ];
 export const TRIP_TAB_TOOLS = ['plan', 'docs', 'checklist', 'polls'];
 
-export const hasTool = (state, id) => !!state.group.features?.includes(id);
+export const hasTool = (state, id) => !!state.group.features?.includes(id) && isOn(id);
 
 const dayNumber = (iso) => Date.UTC(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)) - 1, Number(iso.slice(8, 10))) / 86400000;
 export const daysBetween = (a, b) => dayNumber(b) - dayNumber(a);

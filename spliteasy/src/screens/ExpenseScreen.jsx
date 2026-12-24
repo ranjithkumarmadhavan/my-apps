@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { send } from '../lib/outbox';
+import { isOn } from '../lib/switches';
 import { hasTool, lastExpense, quickPicks } from '../lib/trip';
 import { navigate } from '../lib/router';
 import { allocate, formatMoney, toMajorString, toMinor } from '../lib/money';
@@ -370,7 +371,7 @@ function ExpenseForm({ state, existing, template, startKitty, back }) {
           <fieldset className="field box">
             <legend>Split</legend>
             <Segmented label="Split type" value={splitType} options={SPLIT_OPTIONS} onChange={setSplitType} />
-            {last && (
+            {last && isOn('split_last') && (
               <button type="button" className="link-btn same-split" onClick={() => copySplit(last)}>
                 ↺ Split like last time <span className="muted">({last.desc})</span>
               </button>

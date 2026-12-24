@@ -4,9 +4,10 @@ import { linkProps } from '../lib/router';
 import { formatMoney } from '../lib/money';
 import { Avatar, ErrorText, NetSummary, Spinner, SyncNote, TopBar } from '../components/ui.jsx';
 import { cacheGet, cacheSet } from '../lib/offlineCache';
-import { InstallBanner } from '../components/AppBars.jsx';
+import { InstallBanner, PushHint } from '../components/AppBars.jsx';
 import { HomeTabs } from './AdminScreen.jsx';
 import { useOutbox } from '../lib/outbox';
+import { setSwitchesOff } from '../lib/switches';
 
 export default function GroupsScreen({ user }) {
   const [groups, setGroups] = useState(null);
@@ -28,6 +29,7 @@ export default function GroupsScreen({ user }) {
       api('groups')
         .then((d) => {
           fresh = true;
+          setSwitchesOff(d.appOff);
           setGroups(d.groups);
           setSyncedAt(Date.now());
           setOffline(false);
@@ -61,6 +63,7 @@ export default function GroupsScreen({ user }) {
         {user.isAdmin && <HomeTabs value="groups" />}
         <h1 className="page-title">Hi {user.name.split(' ')[0]}</h1>
         <InstallBanner />
+        <PushHint />
         <SyncNote offline={offline} syncedAt={syncedAt} />
         {waiting > 0 && (
           <p className="sync-note" role="status">

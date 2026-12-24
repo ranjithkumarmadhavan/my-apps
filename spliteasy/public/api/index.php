@@ -14,6 +14,7 @@ declare(strict_types=1);
 
 require __DIR__ . '/../../api/lib/bootstrap.php';
 require_once __DIR__ . '/files.php';
+require_once __DIR__ . '/push.php';
 
 const MAX_AMOUNT = 100000000000;
 const SPLIT_TYPES = ['equal', 'exact', 'shares', 'percent'];
@@ -26,6 +27,17 @@ const CONTACT_KINDS = ['driver', 'hotel', 'guide', 'food', 'emergency', 'other']
 const IDEA_APPS = ['spliteasy', 'site', 'new', 'other'];
 const IDEA_STATUSES = ['new', 'planned', 'done'];
 const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick', 'docs']; // optional trip tools, per group
+// Features the system admin can switch off for everyone (Dashboard → Features). The trip tools above, plus these.
+// Switching one off hides it and refuses its actions; nothing is deleted, and each group's own choice comes back.
+const SWITCHES = ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push'];
+const ACTION_SWITCH = [
+    'save_item' => 'checklist', 'toggle_item' => 'checklist', 'delete_item' => 'checklist',
+    'save_plan' => 'plan', 'delete_plan' => 'plan',
+    'create_poll' => 'polls', 'vote_poll' => 'polls', 'close_poll' => 'polls', 'delete_poll' => 'polls',
+    'save_doc' => 'docs', 'delete_doc' => 'docs', 'doc_file' => 'docs',
+    'remind' => 'remind',
+    'push_subscribe' => 'push', 'push_test' => 'push',
+];
 const CHECKLIST_MAX = 300;
 const PLAN_MAX = 300;
 const POLLS_MAX = 100;
@@ -248,6 +260,57 @@ const SPLITEASY_SCHEMA = [
         INDEX (group_id),
         FOREIGN KEY (group_id) REFERENCES se_groups(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
+    // phone notifications (2026-12)
+    'CREATE TABLE IF NOT EXISTS se_push_keys (
+        id TINYINT UNSIGNED PRIMARY KEY,
+        private_pem TEXT NOT NULL,
+        public_key VARCHAR(100) NOT NULL
+    ) ENGINE=InnoDB',
+    'CREATE TABLE IF NOT EXISTS se_push_subs (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        user_id INT UNSIGNED NOT NULL,
+        endpoint_hash CHAR(64) NOT NULL UNIQUE,
+        endpoint VARCHAR(1000) NOT NULL,
+        p256dh VARCHAR(100) NOT NULL,
+        auth VARCHAR(40) NOT NULL,
+        tz VARCHAR(40) NOT NULL DEFAULT \'\',
+        created_at INT NOT NULL,
+        last_ok INT NOT NULL DEFAULT 0,
+        INDEX (user_id),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB',
+    'CREATE TABLE IF NOT EXISTS se_push_prefs (
+        user_id INT UNSIGNED PRIMARY KEY,
+        kinds VARCHAR(100) NOT NULL,
+        morning_sent DATE NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB',
+    'CREATE TABLE IF NOT EXISTS se_push_queue (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        sub_id INT UNSIGNED NOT NULL,
+        payload TEXT NOT NULL,
+        created_at INT NOT NULL,
+        tries TINYINT UNSIGNED NOT NULL DEFAULT 0,
+        next_at INT NOT NULL DEFAULT 0,
+        claim CHAR(16) NULL,
+        claimed_at INT NOT NULL DEFAULT 0,
+        INDEX (claim),
+        FOREIGN KEY (sub_id) REFERENCES se_push_subs(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
+    'CREATE TABLE IF NOT EXISTS se_push_reminds (
+        group_id INT UNSIGNED NOT NULL,
+        from_member INT UNSIGNED NOT NULL,
+        to_member INT UNSIGNED NOT NULL,
+        at INT NOT NULL,
+        PRIMARY KEY (group_id, from_member, to_member),
+        FOREIGN KEY (group_id) REFERENCES se_groups(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB',
+    'ALTER TABLE se_members ADD COLUMN muted TINYINT(1) NOT NULL DEFAULT 0',
+    // features the system admin has switched off for everyone (2026-12)
+    'CREATE TABLE IF NOT EXISTS se_switches_off (
+        name VARCHAR(20) PRIMARY KEY,
+        at INT NOT NULL
+    ) ENGINE=InnoDB',
 ];
 
 $in = input();
@@ -256,6 +319,7 @@ migrate($db, 'spliteasy', SPLITEASY_SCHEMA);
 $user = require_user($db);
 $uid = (int) $user['id'];
 $action = (string) ($in['action'] ?? '');
+register_shutdown_function(fn () => push_after_reply($db)); // notifications go out after the reply
 
 // ---------- helpers ----------
 
@@ -390,17 +454,31 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
 {
     $gid = (int) $group['id'];
 
-    $st = $db->prepare('SELECT m.id, m.user_id, m.removed, COALESCE(u.name, m.name) AS name, COALESCE(u.upi, m.upi) AS upi
+    // Who a 🔔 reminder can reach as a phone notification (else it goes by WhatsApp).
+    $nudge = [];
+    $st = !switch_on('push') || !switch_on('remind') ? null : $db->prepare('SELECT DISTINCT s.user_id, p.kinds FROM se_members m JOIN se_push_subs s ON s.user_id = m.user_id
+        LEFT JOIN se_push_prefs p ON p.user_id = m.user_id WHERE m.group_id = ? AND m.removed = 0 AND m.muted = 0');
+    if ($st) $st->execute([$gid]);
+    foreach ($st ? $st->fetchAll() : [] as $n) {
+        if (in_array('remind', $n['kinds'] === null ? PUSH_DEFAULT_KINDS : explode(',', $n['kinds']), true)) $nudge[(int) $n['user_id']] = true;
+    }
+    $muted = false;
+    $st = $db->prepare('SELECT m.id, m.user_id, m.removed, m.muted, COALESCE(u.name, m.name) AS name, COALESCE(u.upi, m.upi) AS upi
         FROM se_members m LEFT JOIN users u ON u.id = m.user_id WHERE m.group_id = ? ORDER BY m.id');
     $st->execute([$gid]);
-    $members = array_map(fn ($m) => [
-        'id' => (int) $m['id'],
-        'name' => $m['name'],
-        'upi' => $m['upi'] ?? '',
-        'linked' => $m['user_id'] !== null,
-        'removed' => (bool) $m['removed'],
-        'isMe' => (int) $m['id'] === $meId,
-    ], $st->fetchAll());
+    $members = [];
+    foreach ($st->fetchAll() as $m) {
+        if ((int) $m['id'] === $meId) $muted = (bool) $m['muted'];
+        $members[] = [
+            'id' => (int) $m['id'],
+            'name' => $m['name'],
+            'upi' => $m['upi'] ?? '',
+            'linked' => $m['user_id'] !== null,
+            'removed' => (bool) $m['removed'],
+            'isMe' => (int) $m['id'] === $meId,
+            'canNudge' => $m['user_id'] !== null && isset($nudge[(int) $m['user_id']]),
+        ];
+    }
 
     $st = $db->prepare('SELECT * FROM se_expenses WHERE group_id = ? AND deleted = 0 ORDER BY spent_on DESC, id DESC');
     $st->execute([$gid]);
@@ -565,8 +643,10 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
             'budget' => json_decode($group['budget'] ?: '{}') ?: (object) [],
             'kittyHolder' => $group['kitty_holder'] === null ? null : (int) $group['kitty_holder'],
             'closedAt' => (int) $group['closed_at'],
+            'muted' => $muted,
         ],
         'meId' => $meId,
+        'appOff' => switched_off(),
         'members' => $members,
         'expenses' => array_values($expenses),
         'payments' => $payments,
@@ -629,9 +709,34 @@ function clean_phone($value, bool $required): string
     return $s;
 }
 
+/** Features switched off for everyone by the system admin. */
+function switched_off(bool $fresh = false): array
+{
+    static $off = null;
+    if ($off === null || $fresh) {
+        try {
+            $off = array_values(array_intersect(SWITCHES, db()->query('SELECT name FROM se_switches_off')->fetchAll(PDO::FETCH_COLUMN)));
+        } catch (Throwable $e) {
+            $off = []; // table not made yet (cron before the first request)
+        }
+    }
+    return $off;
+}
+
+function switch_on(string $name): bool
+{
+    return !in_array($name, switched_off(), true);
+}
+
+function require_switch(string $name): void
+{
+    if (!switch_on($name)) fail('This feature is turned off for now.', 403);
+}
+
+/** The trip tools a group has turned on and that aren't switched off for everyone. */
 function group_features(array $group): array
 {
-    return array_values(array_intersect(FEATURES, explode(',', (string) $group['features'])));
+    return array_values(array_diff(array_intersect(FEATURES, explode(',', (string) $group['features'])), switched_off()));
 }
 
 /** The id a phone gives a change it made, so a retry after a dropped connection never saves it twice. */
@@ -784,7 +889,16 @@ function idea_view(array $i): array
  * Sets who a note tags. People already tagged keep their seen state, so an edit only notifies the newly
  * tagged; whoever does the tagging is never notified about themselves.
  */
-function save_mentions(PDO $db, int $groupId, int $noteId, $ids, int $me): void
+function member_name(PDO $db, int $memberId): string
+{
+    if ($memberId === ADMIN_MEMBER) return 'System admin';
+    $st = $db->prepare('SELECT COALESCE(u.name, m.name) FROM se_members m LEFT JOIN users u ON u.id = m.user_id WHERE m.id = ?');
+    $st->execute([$memberId]);
+    return (string) ($st->fetchColumn() ?: 'Someone');
+}
+
+/** Returns the member ids that are newly tagged. */
+function save_mentions(PDO $db, int $groupId, int $noteId, $ids, int $me): array
 {
     $ids = array_values(array_unique(array_filter((array) $ids, 'is_int')));
     $st = $db->prepare('SELECT member_id FROM se_note_mentions WHERE note_id = ?');
@@ -793,9 +907,11 @@ function save_mentions(PDO $db, int $groupId, int $noteId, $ids, int $me): void
     $del = $db->prepare('DELETE FROM se_note_mentions WHERE note_id = ? AND member_id = ?');
     foreach (array_diff($old, $ids) as $m) $del->execute([$noteId, $m]);
     $ins = $db->prepare('INSERT INTO se_note_mentions (note_id, member_id, tagged_by, created_at, seen_at) VALUES (?, ?, ?, ?, ?)');
-    foreach (array_diff(array_intersect($ids, member_ids($db, $groupId, true)), $old) as $m) {
+    $new = array_values(array_diff(array_intersect($ids, member_ids($db, $groupId, true)), $old));
+    foreach ($new as $m) {
         $ins->execute([$noteId, $m, $me, time(), $m === $me ? time() : 0]);
     }
+    return $new;
 }
 
 /** Validates the payer/split lists of an expense against the group's members. */
@@ -814,6 +930,8 @@ function check_people(array $list, string $key, array $memberIds, string $what):
 
 // ---------- actions ----------
 
+if (isset(ACTION_SWITCH[$action])) require_switch(ACTION_SWITCH[$action]);
+
 switch ($action) {
     case 'groups':
         $st = $db->prepare('SELECT g.id, g.name, g.emoji, g.currency, g.updated_at, g.closed_at, m.id AS me,
@@ -831,7 +949,7 @@ switch ($action) {
             'closedAt' => (int) $g['closed_at'],
             'net' => (object) member_net($db, (int) $g['id'], (int) $g['me']),
         ], $st->fetchAll());
-        reply(['groups' => $groups]);
+        reply(['groups' => $groups, 'appOff' => switched_off()]);
 
     case 'create_group':
         $name = clean_text($in['name'] ?? '', 60);
@@ -856,7 +974,7 @@ switch ($action) {
     case 'group':
         [$group, $me] = membership($db, (int) ($in['id'] ?? 0), $uid);
         if (isset($in['since']) && (int) $in['since'] === (int) $group['version']) {
-            reply(['unchanged' => true]);
+            reply(['unchanged' => true, 'appOff' => switched_off()]);
         }
         reply(group_state($db, $group, $me, $uid));
 
@@ -962,6 +1080,7 @@ switch ($action) {
         if ($desc === '') fail('Please add a description');
         if ($currency === '') fail('Unknown currency');
         $kitty = !empty($in['kitty']);
+        if ($kitty) require_switch('kitty');
 
         $id = (int) ($in['id'] ?? 0);
         $cid = $id ? null : client_id($in['clientId'] ?? null);
@@ -1026,6 +1145,18 @@ switch ($action) {
         log_activity($db, $gid, $me, ['type' => $existing ? 'expense_edit' : 'expense_add', 'desc' => $desc, 'currency' => $currency, 'amount' => $amount]);
         bump($db, $gid);
         $db->commit();
+        if (!$existing) {
+            $paid = array_column($payers, 'a', 'm');
+            $owe = array_filter(array_column($shares, 'a', 'm'));
+            $who = member_name($db, $me);
+            $total = push_money($amount, $currency);
+            push_notify($db, $group, array_merge(array_keys($paid), array_keys($owe)), $me, 'money', function (int $m) use ($paid, $owe, $who, $desc, $total, $currency, $kitty, $gid) {
+                $parts = [];
+                if (isset($owe[$m])) $parts[] = 'your share ' . push_money($owe[$m], $currency);
+                if (isset($paid[$m]) && !$kitty) $parts[] = 'you paid ' . push_money($paid[$m], $currency);
+                return ['body' => "$who added “{$desc}” $total" . ($kitty ? ' from the kitty' : '') . ($parts ? ' · ' . implode(' · ', $parts) : ''), 'url' => "/spliteasy/g/$gid"];
+            });
+        }
         reply(['expenseId' => $id]);
 
     case 'delete_expense':
@@ -1058,6 +1189,7 @@ switch ($action) {
         }
         $kind = (string) ($in['kind'] ?? '');
         if (!in_array($kind, ['', 'kitty_in'], true)) fail('Unknown kind of payment');
+        if ($kind === 'kitty_in') require_switch('kitty');
         $active = member_ids($db, $gid, true);
         $from = $in['from'] ?? null;
         $to = $in['to'] ?? null;
@@ -1080,6 +1212,19 @@ switch ($action) {
         log_activity($db, $gid, $me, ['type' => 'payment_add', 'kind' => $kind, 'from' => $from, 'to' => $to, 'currency' => $currency, 'amount' => $amount]);
         bump($db, $gid);
         $db->commit();
+        $who = member_name($db, $me);
+        $fromName = member_name($db, $from);
+        $toName = member_name($db, $to);
+        $amt = push_money($amount, $currency);
+        push_notify($db, $group, [$from, $to], $me, 'money', function (int $m) use ($kind, $from, $to, $me, $who, $fromName, $toName, $amt, $gid) {
+            $url = "/spliteasy/g/$gid?tab=balances";
+            if ($kind === 'kitty_in') {
+                if ($m === $to && $m !== $from) return ['body' => "$fromName put $amt in the kitty", 'url' => $url];
+                return $m === $from ? ['body' => "$who recorded $amt from you into the kitty", 'url' => $url] : null;
+            }
+            if ($m === $to) return ['body' => $me === $from ? "$fromName paid you $amt" : "$who recorded that $fromName paid you $amt", 'url' => $url];
+            return ['body' => $me === $to ? "$toName recorded that you paid them $amt" : "$who recorded that you paid $toName $amt", 'url' => $url];
+        });
         reply(['paymentId' => $pid]);
 
     case 'delete_payment':
@@ -1112,10 +1257,14 @@ switch ($action) {
                 ->execute([$gid, $body, empty($in['pinned']) ? 0 : 1, $me, time(), time()]);
         }
         $noteId = $id ?: (int) $db->lastInsertId();
-        save_mentions($db, $gid, $noteId, $in['mentions'] ?? [], $me);
+        $tagged = save_mentions($db, $gid, $noteId, $in['mentions'] ?? [], $me);
         log_activity($db, $gid, $me, ['type' => $id ? 'note_edit' : 'note_add']);
         bump($db, $gid);
         $db->commit();
+        if ($tagged) {
+            $snippet = mb_strimwidth(preg_replace('/\s+/u', ' ', $body), 0, 120, '…');
+            push_notify($db, $group, $tagged, $me, 'tags', ['body' => member_name($db, $me) . " tagged you in a note: “{$snippet}”", 'url' => "/spliteasy/g/$gid?tab=notes&note=$noteId", 'tag' => "note-$noteId"]);
+        }
         reply(['ok' => true]);
 
     case 'pin_note':
@@ -1187,7 +1336,9 @@ switch ($action) {
         [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
         $gid = (int) $group['id'];
         $before = group_features($group);
-        $features = array_key_exists('features', $in) ? array_values(array_intersect(FEATURES, (array) $in['features'])) : $before;
+        $features = array_key_exists('features', $in) ? array_values(array_diff(array_intersect(FEATURES, (array) $in['features']), switched_off())) : $before;
+        // Tools switched off for everyone keep this group's own choice for when they come back.
+        $kept = array_values(array_intersect(explode(',', (string) $group['features']), FEATURES, switched_off()));
         $start = array_key_exists('tripStart', $in) ? optional_date($in['tripStart']) : $group['trip_start'];
         $end = array_key_exists('tripEnd', $in) ? optional_date($in['tripEnd']) : $group['trip_end'];
         if ($start && $end && $end < $start) fail("The trip can't end before it starts");
@@ -1204,11 +1355,13 @@ switch ($action) {
                 if ($v > 0) $cats[$c] = $v;
             }
             $budget = json_encode(['total' => $total, 'cats' => (object) $cats]);
+            if ($budget !== $group['budget']) require_switch('budget');
         }
         $holder = $group['kitty_holder'] === null ? null : (int) $group['kitty_holder'];
         $newHolder = $holder;
         if (array_key_exists('kittyHolder', $in) && $in['kittyHolder'] !== $holder) {
             $h = $in['kittyHolder'];
+            require_switch('kitty');
             if (!is_int($h) || !in_array($h, member_ids($db, $gid, true), true)) fail('Please choose who holds the kitty');
             $newHolder = $h;
             $left = $holder === null ? 0 : kitty_left($db, $group);
@@ -1220,7 +1373,7 @@ switch ($action) {
             log_activity($db, $gid, $me, ['type' => 'kitty_holder', 'holder' => $newHolder, 'from' => $holder, 'currency' => $group['currency'], 'amount' => $left]);
         }
         $db->prepare('UPDATE se_groups SET features = ?, trip_start = ?, trip_end = ?, budget = ?, kitty_holder = ? WHERE id = ?')
-            ->execute([implode(',', $features), $start, $end, $budget, $newHolder, $gid]);
+            ->execute([implode(',', array_merge($features, $kept)), $start, $end, $budget, $newHolder, $gid]);
         $on = array_values(array_diff($features, $before));
         $off = array_values(array_diff($before, $features));
         if ($on || $off || $start !== $group['trip_start'] || $end !== $group['trip_end'] || $budget !== $group['budget']) {
@@ -1234,6 +1387,7 @@ switch ($action) {
         $db->beginTransaction();
         [$group, $me] = membership($db, (int) ($in['id'] ?? 0), $uid, true);
         $closed = !empty($in['closed']);
+        if ($closed) require_switch('close');
         $db->prepare('UPDATE se_groups SET closed_at = ? WHERE id = ?')->execute([$closed ? time() : 0, $group['id']]);
         log_activity($db, (int) $group['id'], $me, ['type' => $closed ? 'trip_close' : 'trip_reopen']);
         bump($db, (int) $group['id']);
@@ -1250,8 +1404,9 @@ switch ($action) {
         $assignee = $in['assignee'] ?? null;
         if ($assignee !== null && (!is_int($assignee) || !in_array($assignee, member_ids($db, $gid, true), true))) fail("Please choose who it's for");
         $id = (int) ($in['id'] ?? 0);
+        $before = null;
         if ($id) {
-            find_row($db, 'se_checklist', $group, $id, 'This item was deleted by someone else');
+            $before = find_row($db, 'se_checklist', $group, $id, 'This item was deleted by someone else');
             $db->prepare('UPDATE se_checklist SET text = ?, kind = ?, assignee = ?, updated_at = ? WHERE id = ?')->execute([$text, $kind, $assignee, time(), $id]);
         } else {
             $st = $db->prepare('SELECT COUNT(*) FROM se_checklist WHERE group_id = ?');
@@ -1262,6 +1417,9 @@ switch ($action) {
         }
         bump($db, $gid);
         $db->commit();
+        if ($assignee !== null && (!$before || (int) $before['assignee'] !== $assignee)) {
+            push_notify($db, $group, [$assignee], $me, 'items', ['body' => member_name($db, $me) . " put “{$text}” on the checklist for you", 'url' => "/spliteasy/g/$gid?tab=trip&view=checklist"]);
+        }
         reply(['ok' => true]);
 
     case 'toggle_item':
@@ -1349,6 +1507,7 @@ switch ($action) {
         log_activity($db, $gid, $me, ['type' => 'poll_add', 'question' => $question]);
         bump($db, $gid);
         $db->commit();
+        push_notify($db, $group, member_ids($db, $gid, true), $me, 'polls', ['body' => member_name($db, $me) . " asked: “{$question}” Tap to vote.", 'url' => "/spliteasy/g/$gid?tab=trip&view=polls"]);
         reply(['ok' => true]);
 
     case 'vote_poll':
@@ -1455,6 +1614,91 @@ switch ($action) {
         $data = @file_get_contents(se_group_dir((int) $group['id']) . '/' . $row['file']);
         if ($data === false) fail('This file is missing on the server', 404);
         reply(['id' => (int) $row['id'], 'mime' => $row['mime'], 'data' => base64_encode($data)]);
+
+    case 'push_config':
+        $endpoint = (string) ($in['endpoint'] ?? '');
+        $here = false;
+        if ($endpoint !== '') {
+            $st = $db->prepare('SELECT 1 FROM se_push_subs WHERE endpoint_hash = ? AND user_id = ?');
+            $st->execute([hash('sha256', $endpoint), $uid]);
+            $here = (bool) $st->fetchColumn();
+        }
+        reply(['key' => push_b64u(push_vapid($db)['public']), 'kinds' => push_kinds($db, $uid), 'thisDevice' => $here, 'off' => !switch_on('push')]);
+
+    case 'push_subscribe':
+        $endpoint = (string) ($in['endpoint'] ?? '');
+        $p256dh = push_b64u_decode($in['keys']['p256dh'] ?? '');
+        $auth = push_b64u_decode($in['keys']['auth'] ?? '');
+        if (strlen($endpoint) > 1000 || !push_endpoint_ok($endpoint)) fail("This browser's notification service isn't supported");
+        if (strlen($p256dh) !== 65 || $p256dh[0] !== "\x04" || strlen($auth) !== 16 || !push_public_key($p256dh)) fail('Please check the notification keys');
+        $tz = (string) ($in['tz'] ?? '');
+        if (!in_array($tz, DateTimeZone::listIdentifiers(), true)) $tz = '';
+        $db->prepare('INSERT INTO se_push_subs (user_id, endpoint_hash, endpoint, p256dh, auth, tz, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE user_id = VALUES(user_id), p256dh = VALUES(p256dh), auth = VALUES(auth), tz = IF(VALUES(tz) = \'\', tz, VALUES(tz))')
+            ->execute([$uid, hash('sha256', $endpoint), $endpoint, push_b64u($p256dh), push_b64u($auth), $tz, time()]);
+        // A person keeps at most PUSH_SUBS_PER_USER devices; the oldest go first.
+        $st = $db->prepare('SELECT id FROM se_push_subs WHERE user_id = ? ORDER BY id DESC LIMIT 100 OFFSET ' . PUSH_SUBS_PER_USER);
+        $st->execute([$uid]);
+        foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $old) $db->prepare('DELETE FROM se_push_subs WHERE id = ?')->execute([$old]);
+        reply(['ok' => true]);
+
+    case 'push_unsubscribe':
+        $db->prepare('DELETE FROM se_push_subs WHERE endpoint_hash = ? AND user_id = ?')->execute([hash('sha256', (string) ($in['endpoint'] ?? '')), $uid]);
+        reply(['ok' => true]);
+
+    case 'push_prefs':
+        $kinds = array_values(array_intersect(PUSH_KINDS, (array) ($in['kinds'] ?? [])));
+        $db->prepare('INSERT INTO se_push_prefs (user_id, kinds) VALUES (?, ?) ON DUPLICATE KEY UPDATE kinds = VALUES(kinds)')->execute([$uid, implode(',', $kinds)]);
+        reply(['kinds' => $kinds]);
+
+    case 'push_test':
+        $st = $db->prepare('SELECT COUNT(*) FROM se_push_subs WHERE user_id = ?');
+        $st->execute([$uid]);
+        if (!(int) $st->fetchColumn()) fail('Turn on notifications on this device first');
+        $ins = $db->prepare('INSERT INTO se_push_queue (sub_id, payload, created_at) SELECT id, ?, ? FROM se_push_subs WHERE user_id = ?');
+        $ins->execute([json_encode(['title' => '🔔 SplitEasy', 'body' => "Notifications are working. You'll hear about expenses and payments with you, tags and reminders.", 'url' => '/spliteasy/account', 'tag' => 'test'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), time(), $uid]);
+        $GLOBALS['push_pending'] = true;
+        reply(['sent' => $ins->rowCount()]);
+
+    case 'push_selftest':
+        // Encrypts a fixed text to keys the caller supplies and signs a token for a made-up audience,
+        // so a test script can check our encryption and signatures without a real device.
+        $p256dh = push_b64u_decode($in['p256dh'] ?? '');
+        $auth = push_b64u_decode($in['auth'] ?? '');
+        if (strlen($p256dh) !== 65 || strlen($auth) !== 16) fail('Bad keys');
+        $vapid = push_vapid($db);
+        reply([
+            'body' => push_b64u(push_encrypt('SplitEasy push self-test ✓', $p256dh, $auth)),
+            'authorization' => push_vapid_header('https://selftest.invalid/x', $vapid, 60),
+        ]);
+
+    case 'mute_group':
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid);
+        if ($me === ADMIN_MEMBER) fail("You're not a member of this group");
+        $db->prepare('UPDATE se_members SET muted = ? WHERE id = ?')->execute([empty($in['muted']) ? 0 : 1, $me]);
+        reply(['ok' => true]);
+
+    case 'remind':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $gid = (int) $group['id'];
+        $to = $in['to'] ?? null;
+        if (!is_int($to) || $to === $me || !in_array($to, member_ids($db, $gid, true), true)) fail('Please choose who to remind');
+        $currency = clean_currency($in['currency'] ?? '');
+        if ($currency === '') fail('Unknown currency');
+        $amount = valid_amount($in['amount'] ?? null);
+        $st = $db->prepare('SELECT at FROM se_push_reminds WHERE group_id = ? AND from_member = ? AND to_member = ?');
+        $st->execute([$gid, $me, $to]);
+        $last = (int) $st->fetchColumn();
+        if ($last > time() - 6 * 3600) fail('You sent ' . member_name($db, $to) . ' a reminder in the last few hours. Give them a little time.', 429);
+        $sent = push_notify($db, $group, [$to], $me, 'remind', [
+            'body' => member_name($db, $me) . ' sent a friendly reminder: you owe them ' . push_money($amount, $currency) . '. Tap to settle up.',
+            'url' => "/spliteasy/g/$gid?tab=balances",
+            'tag' => "remind-$gid-$me",
+        ]);
+        if ($sent) $db->prepare('REPLACE INTO se_push_reminds (group_id, from_member, to_member, at) VALUES (?, ?, ?, ?)')->execute([$gid, $me, $to, time()]);
+        $db->commit();
+        reply(['sent' => $sent > 0]);
 
     case 'mentions':
         // Notes that tag the caller and that they haven't looked at yet, newest first.
@@ -1585,6 +1829,18 @@ switch ($action) {
             }
         }
         reply(['groups' => array_values($groups), 'limit' => ADMIN_LIST_LIMIT]);
+
+    case 'admin_switches':
+        require_admin($user);
+        reply(['off' => switched_off(true)]);
+
+    case 'admin_set_switch':
+        require_admin($user);
+        $name = (string) ($in['name'] ?? '');
+        if (!in_array($name, SWITCHES, true)) fail('Unknown feature');
+        if (!empty($in['on'])) $db->prepare('DELETE FROM se_switches_off WHERE name = ?')->execute([$name]);
+        else $db->prepare('INSERT IGNORE INTO se_switches_off (name, at) VALUES (?, ?)')->execute([$name, time()]);
+        reply(['off' => switched_off(true)]);
 
     case 'admin_users':
         require_admin($user);

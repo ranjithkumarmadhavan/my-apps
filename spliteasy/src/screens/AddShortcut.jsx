@@ -2,6 +2,7 @@
 // group used last on this phone, or the groups list when there isn't one yet.
 import { useEffect } from 'react';
 import { navigate } from '../lib/router';
+import { isOn } from '../lib/switches';
 import { Spinner } from '../components/ui.jsx';
 
 const KEY = 'spliteasy:last-group';
@@ -19,7 +20,7 @@ export default function AddShortcut({ user }) {
     let target = '/';
     try {
       const [uid, gid] = (localStorage.getItem(KEY) ?? '').split(':').map(Number);
-      if (uid === user.id && gid > 0) target = `/g/${gid}/expense/new`;
+      if (uid === user.id && gid > 0 && isOn('shortcut')) target = `/g/${gid}/expense/new`;
     } catch {
       // storage blocked
     }

@@ -1,4 +1,7 @@
 import { useState } from 'react';
+import { enablePush, pushSupport } from '../lib/push';
+import { isOn } from '../lib/switches';
+import { useToast } from './ui.jsx';
 import { applyUpdate, useInstall, useOnline, useUpdateReady } from '../lib/pwa';
 
 /** Fixed bars shown over every screen: offline notice and "new version available". */
@@ -103,6 +106,67 @@ export function InstallSection() {
           To install, open this page in Chrome and choose <b>Install app</b> (or <b>Add to Home screen</b>) from the ⋮ menu.
         </p>
       )}
+    </section>
+  );
+}
+
+const PUSH_HINT_KEY = 'spliteasy:push-hint-dismissed';
+
+function readFlag(key) {
+  try {
+    return localStorage.getItem(key) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/** One-time "turn on notifications" card for the groups list (after the install card is gone). */
+export function PushHint() {
+  const toast = useToast();
+  const { mode } = useInstall();
+  const [hidden, setHidden] = useState(() => readFlag(PUSH_HINT_KEY));
+  const [busy, setBusy] = useState(false);
+  const installCard = !readFlag(DISMISS_KEY) && (mode === 'prompt' || mode === 'ios');
+  if (hidden || installCard || !isOn('push') || pushSupport() !== 'ok' || Notification.permission !== 'default') return null;
+
+  const dismiss = () => {
+    try {
+      localStorage.setItem(PUSH_HINT_KEY, '1');
+    } catch {
+      // private mode: just hide it for this visit
+    }
+    setHidden(true);
+  };
+  const turnOn = async () => {
+    setBusy(true);
+    try {
+      await enablePush();
+      toast('Notifications are on. Choose which ones in your account.');
+      dismiss();
+    } catch (e) {
+      toast(e.message, 'err');
+      if (Notification.permission !== 'default') dismiss();
+    }
+    setBusy(false);
+  };
+
+  return (
+    <section className="install-banner">
+      <span className="push-hint-icon" aria-hidden>
+        🔔
+      </span>
+      <div className="install-text">
+        <strong>Get notified</strong>
+        <span>When friends add expenses with you, tag you or remind you to settle up.</span>
+      </div>
+      <button className="btn small primary" disabled={busy} onClick={turnOn}>
+        Turn on
+      </button>
+      <button className="icon-btn" aria-label="Dismiss" onClick={dismiss}>
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden>
+          <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
+        </svg>
+      </button>
     </section>
   );
 }

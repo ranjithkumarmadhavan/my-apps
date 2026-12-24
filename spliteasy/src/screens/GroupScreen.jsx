@@ -28,6 +28,7 @@ import { DocViewerHost, TodayDocsStrip } from './DocsView.jsx';
 import { syncDocCopies } from '../lib/docs';
 import { rememberGroup } from './AddShortcut.jsx';
 import { discardTemp } from '../lib/outbox';
+import { isOn, useSwitches } from '../lib/switches';
 import { TOOLS, reminderText, whatsappShare } from '../lib/trip';
 import { GROUP_EMOJIS } from './NewGroupScreen.jsx';
 
@@ -43,6 +44,7 @@ const TABS = [
 
 export default function GroupScreen({ id, tab, noteId, view, user }) {
   const { state, error, offline, syncedAt, queue, reload } = useGroup(id);
+  const on = useSwitches();
   const [settings, setSettings] = useState(false);
   const [tools, setTools] = useState(false);
   const [summary, setSummary] = useState(false);
@@ -168,7 +170,7 @@ export default function GroupScreen({ id, tab, noteId, view, user }) {
           <Segmented label="Group sections" value={tab} options={tabs} onChange={(t) => navigate(`/g/${id}?tab=${t}`, { replace: true })} />
         </div>
 
-        <ClosedBanner state={state} reload={reload} onShare={() => setSummary(true)} />
+        <ClosedBanner state={state} reload={reload} onShare={on('summary') ? () => setSummary(true) : null} />
         <SyncCards state={state} queue={queue} />
         {tab === 'expenses' && !adminView && <ToolsHint state={state} onOpen={() => setTools(true)} />}
         {tab === 'expenses' && <TodayDocsStrip state={state} />}
@@ -182,7 +184,7 @@ export default function GroupScreen({ id, tab, noteId, view, user }) {
         {tab === 'insights' && (
           <div className="insights-top">
             <BudgetCard state={state} onEdit={() => setTools(true)} />
-            {state.expenses.length > 0 && (
+            {state.expenses.length > 0 && on('summary') && (
               <button className="btn share-summary" onClick={() => setSummary(true)}>
                 🖼️ Share trip summary
               </button>
@@ -412,7 +414,10 @@ function PaymentRow({ p, name, obj, groupId, reload }) {
 // ---------- balances ----------
 
 function BalancesTab({ state }) {
+  const toast = useToast();
   const { name, obj, byId } = people(state);
+  const [nudging, setNudging] = useState('');
+  const canRemind = useSwitches()('remind');
   const remind = (t, cur) => {
     const debtor = byId.get(t.from);
     const creditor = byId.get(t.to);
@@ -427,6 +432,22 @@ function BalancesTab({ state }) {
         link: fullUrl(`/g/${state.group.id}?tab=balances`),
       }),
     );
+  };
+  // People who can get notifications are reminded on their phone; if that doesn't work, WhatsApp.
+  const nudge = async (t, cur) => {
+    const key = `${t.from}-${cur}`;
+    setNudging(key);
+    try {
+      const { sent } = await api('remind', { groupId: state.group.id, to: t.from, currency: cur, amount: t.amount });
+      if (sent) toast(`Reminder sent to ${byId.get(t.from)?.name}`);
+      else {
+        toast(`${byId.get(t.from)?.name} can't get notifications right now, so opening WhatsApp`);
+        window.open(remind(t, cur), '_blank', 'noreferrer');
+      }
+    } catch (e) {
+      toast(e.message, 'err');
+    }
+    setNudging('');
   };
   const { group } = state;
   const byCur = balances(state.expenses, state.payments);
@@ -480,7 +501,11 @@ function BalancesTab({ state }) {
             </p>
           )}
           <h3 className="sub-head">Suggested payments</h3>
-          {plan.some((t) => !byId.get(t.from)?.isMe) && <p className="muted small remind-tip">🔔 sends a friendly reminder on WhatsApp.</p>}
+          {canRemind && plan.some((t) => !byId.get(t.from)?.isMe) && (
+            <p className="muted small remind-tip">
+              🔔 sends a friendly reminder{plan.some((t) => !byId.get(t.from)?.isMe && byId.get(t.from)?.canNudge) ? ' (as a notification on their phone, or on WhatsApp)' : ' on WhatsApp'}.
+            </p>
+          )}
           {plan.length ? (
             <ul className="list">
               {plan.map((t) => (
@@ -492,18 +517,29 @@ function BalancesTab({ state }) {
                     </span>
                     <Money amount={t.amount} currency={cur} tone="plain" />
                   </span>
-                  {!byId.get(t.from)?.isMe && (
-                    <a
-                      className="btn small icon-only"
-                      href={remind(t, cur)}
-                      target="_blank"
-                      rel="noreferrer"
-                      aria-label={`Remind ${byId.get(t.from)?.name} on WhatsApp`}
-                      title="Remind on WhatsApp"
-                    >
-                      🔔
-                    </a>
-                  )}
+                  {canRemind && !byId.get(t.from)?.isMe &&
+                    (byId.get(t.from)?.canNudge ? (
+                      <button
+                        className="btn small icon-only"
+                        disabled={nudging === `${t.from}-${cur}`}
+                        aria-label={`Remind ${byId.get(t.from)?.name} with a notification`}
+                        title="Send a reminder to their phone"
+                        onClick={() => nudge(t, cur)}
+                      >
+                        🔔
+                      </button>
+                    ) : (
+                      <a
+                        className="btn small icon-only"
+                        href={remind(t, cur)}
+                        target="_blank"
+                        rel="noreferrer"
+                        aria-label={`Remind ${byId.get(t.from)?.name} on WhatsApp`}
+                        title="Remind on WhatsApp"
+                      >
+                        🔔
+                      </a>
+                    ))}
                   <a
                     className="btn small primary"
                     {...linkProps(`/g/${group.id}/pay?from=${t.from}&to=${t.to}&amount=${t.amount}&currency=${cur}`)}
@@ -853,6 +889,16 @@ function SettingsSheet({ state, reload, onClose, onTools, onSummary }) {
     }
   }
 
+  async function toggleMute() {
+    try {
+      await api('mute_group', { groupId: group.id, muted: !group.muted });
+      toast(group.muted ? 'Notifications for this group are back on' : "Muted. You won't get notifications from this group.");
+      reload();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
   async function closeTrip() {
     const unsettled = Object.values(balances(state.expenses, state.payments)).some((net) => Object.values(net).some(Boolean));
     const msg = unsettled
@@ -863,7 +909,8 @@ function SettingsSheet({ state, reload, onClose, onTools, onSummary }) {
       await api('close_group', { id: group.id, closed: true });
       toast('Trip closed');
       reload();
-      onSummary();
+      if (isOn('summary')) onSummary();
+      else onClose();
     } catch (err) {
       setError(err.message);
     }
@@ -935,12 +982,17 @@ function SettingsSheet({ state, reload, onClose, onTools, onSummary }) {
         <button className="btn" onClick={onTools}>
           🧳 Trip tools{group.features?.length ? ` · ${group.features.length} on` : ''}
         </button>
-        {state.expenses.length > 0 && (
+        {state.meId !== ADMIN_MEMBER && (
+          <button className="btn" onClick={toggleMute}>
+            {group.muted ? '🔔 Unmute this group' : '🔕 Mute this group'}
+          </button>
+        )}
+        {state.expenses.length > 0 && isOn('summary') && (
           <button className="btn" onClick={onSummary}>
             🖼️ Share trip summary
           </button>
         )}
-        {!group.closedAt && (
+        {!group.closedAt && isOn('close') && (
           <button className="btn" onClick={closeTrip}>
             🏁 Close trip
           </button>

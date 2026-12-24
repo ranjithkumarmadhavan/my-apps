@@ -6,6 +6,7 @@ import { fullUrl, linkProps } from '../lib/router';
 import { formatMoney, toMajorString, toMinor } from '../lib/money';
 import { people } from '../lib/useGroup';
 import { send, discard, keepMine } from '../lib/outbox';
+import { isOn } from '../lib/switches';
 import { TOOLS, budgetStatus, budgetTone, hasTool, kittyStatus, quickPicks, whatsappShare } from '../lib/trip';
 import { Avatar, CATEGORY_LIST, ErrorText, Sheet, formatDate, todayISO, useToast } from '../components/ui.jsx';
 
@@ -110,7 +111,7 @@ export function TripToolsSheet({ state, reload, onClose }) {
       <form className="stack" onSubmit={save}>
         <p className="muted small">Turn on what helps this trip. You can change this any time, and turning a tool off keeps its data.</p>
         <ul className="tool-list">
-          {TOOLS.map((t) => (
+          {TOOLS.filter((t) => isOn(t.id)).map((t) => (
             <li key={t.id}>
               <label className="tool-row">
                 <span className="tool-emoji" aria-hidden>
@@ -547,9 +548,11 @@ export function ClosedBanner({ state, reload, onShare }) {
         <strong>This trip is closed</strong>
         <p className="muted small">Closed on {formatDate(new Date(state.group.closedAt * 1000).toISOString().slice(0, 10), { dateStyle: 'medium' })}. Everything stays readable.</p>
         <div className="row-buttons">
-          <button className="btn small" onClick={onShare}>
-            Share summary
-          </button>
+          {onShare && (
+            <button className="btn small" onClick={onShare}>
+              Share summary
+            </button>
+          )}
           <button className="btn small" onClick={reopen}>
             Reopen
           </button>

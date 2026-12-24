@@ -5,6 +5,7 @@
 // Until then, screens show the queued changes merged into the group (marked "Waiting to sync").
 import { useEffect, useState } from 'react';
 import { api } from './api';
+import { isOn } from './switches';
 import { allocate } from './money';
 import { cacheGet, cacheSet } from './offlineCache';
 
@@ -63,6 +64,9 @@ export async function send(action, body) {
       return { queued: true };
     }
   }
+
+  // Offline adding switched off by the admin: send now or fail, like any other action.
+  if (!isOn('offline')) return api(action, b);
 
   const pendingHere = items.some((x) => x.groupId === b.groupId && x.status === 'pending');
   if (!pendingHere && navigator.onLine !== false) {

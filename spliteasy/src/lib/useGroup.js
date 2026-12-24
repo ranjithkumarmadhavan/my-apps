@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
 import { cacheGet, cacheSet } from './offlineCache';
 import { applyOutbox, flush, pendingCount, useOutbox } from './outbox';
+import { setSwitchesOff } from './switches';
 
 const POLL_MS = 4000;
 export const ADMIN_MEMBER = 0; // "by" id of changes made by the system admin, who is never a member
@@ -26,9 +27,12 @@ export function useGroup(id) {
         if (pendingCount()) await flush(); // send changes made offline before asking for the latest
         const d = await api('group', force || version.current === null ? { id } : { id, since: version.current });
         fresh.current = true;
+        // The admin switched a feature on or off: fetch the whole group again (its tool list changes).
+        if (d.unchanged && setSwitchesOff(d.appOff)) return load(true);
         if (!d.unchanged) {
           version.current = d.group.version;
           latest.current = d;
+          setSwitchesOff(d.appOff);
           setState(d);
         }
         // The admin's look into someone else's group (meId 0) isn't kept on the device.
