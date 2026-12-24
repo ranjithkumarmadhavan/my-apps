@@ -20,6 +20,10 @@ const CATEGORIES = ['food', 'travel', 'stay', 'shopping', 'fun', 'bills', 'other
 const ACTIVITY_LIMIT = 100;
 const NOTE_MAX = 2000;
 const NOTES_PER_GROUP = 200;
+const CONTACTS_PER_GROUP = 100;
+const CONTACT_KINDS = ['driver', 'hotel', 'guide', 'food', 'emergency', 'other'];
+const IDEA_APPS = ['spliteasy', 'site', 'new', 'other'];
+const IDEA_STATUSES = ['new', 'planned', 'done'];
 const ADMIN_MEMBER = 0; // member id used for changes by the system admin, who is never a member
 const ADMIN_LIST_LIMIT = 200;
 
@@ -128,6 +132,30 @@ const SPLITEASY_SCHEMA = [
         INDEX (member_id, seen_at),
         FOREIGN KEY (note_id) REFERENCES se_notes(id) ON DELETE CASCADE
     ) ENGINE=InnoDB',
+    'CREATE TABLE IF NOT EXISTS se_contacts (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        group_id INT UNSIGNED NOT NULL,
+        name VARCHAR(60) NOT NULL,
+        kind VARCHAR(12) NOT NULL,
+        phone VARCHAR(24) NOT NULL,
+        phone2 VARCHAR(24) NOT NULL DEFAULT \'\',
+        info VARCHAR(200) NOT NULL DEFAULT \'\',
+        version INT UNSIGNED NOT NULL DEFAULT 1,
+        created_by INT UNSIGNED NOT NULL,
+        created_at INT NOT NULL,
+        updated_at INT NOT NULL,
+        INDEX (group_id),
+        FOREIGN KEY (group_id) REFERENCES se_groups(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
+    'CREATE TABLE IF NOT EXISTS admin_ideas (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        body TEXT NOT NULL,
+        app VARCHAR(12) NOT NULL,
+        priority TINYINT NOT NULL DEFAULT 1,
+        status VARCHAR(8) NOT NULL DEFAULT \'new\',
+        created_at INT NOT NULL,
+        updated_at INT NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
 ];
 
 $in = input();
@@ -348,6 +376,21 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
         'updatedAt' => (int) $n['updated_at'],
     ], $noteRows);
 
+    $st = $db->prepare('SELECT * FROM se_contacts WHERE group_id = ? ORDER BY name, id');
+    $st->execute([$gid]);
+    $contacts = array_map(fn ($c) => [
+        'id' => (int) $c['id'],
+        'name' => $c['name'],
+        'kind' => $c['kind'],
+        'phone' => $c['phone'],
+        'phone2' => $c['phone2'],
+        'info' => $c['info'],
+        'version' => (int) $c['version'],
+        'by' => (int) $c['created_by'],
+        'createdAt' => (int) $c['created_at'],
+        'updatedAt' => (int) $c['updated_at'],
+    ], $st->fetchAll());
+
     $st = $db->prepare('SELECT * FROM se_activity WHERE group_id = ? ORDER BY id DESC LIMIT ' . ACTIVITY_LIMIT);
     $st->execute([$gid]);
     $activity = array_map(fn ($a) => [
@@ -373,6 +416,7 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
         'expenses' => array_values($expenses),
         'payments' => $payments,
         'notes' => $notes,
+        'contacts' => $contacts,
         'activity' => $activity,
     ];
 }
@@ -396,12 +440,47 @@ function find_note(PDO $db, array $group, $id): array
 }
 
 /** Notes are changed by whoever added them, the group's creator or the system admin. */
-function check_note_change(array $note, array $group, int $me, int $uid, $version): void
+function check_note_change(array $note, array $group, int $me, int $uid, $version, string $what = 'note'): void
 {
     if ((int) $note['created_by'] !== $me && (int) $group['owner_id'] !== $uid && $me !== ADMIN_MEMBER) {
-        fail('Only the person who added this note or the group creator can change it', 403);
+        fail("Only the person who added this $what or the group creator can change it", 403);
     }
-    if ((int) $note['version'] !== (int) $version) fail('Someone else just changed this note. Close it to see their version.', 409);
+    if ((int) $note['version'] !== (int) $version) fail("Someone else just changed this $what. Close it to see their version.", 409);
+}
+
+function find_contact(PDO $db, array $group, $id): array
+{
+    $st = $db->prepare('SELECT * FROM se_contacts WHERE id = ? AND group_id = ?');
+    $st->execute([(int) $id, $group['id']]);
+    $contact = $st->fetch();
+    if (!$contact) fail('This contact was deleted by someone else', 409);
+    return $contact;
+}
+
+/** A phone number as typed ("+91 98450 12345"): digits with spaces, dashes, dots or brackets. */
+function clean_phone($value, bool $required): string
+{
+    $s = trim((string) preg_replace('/\s+/', ' ', (string) $value));
+    if ($s === '') {
+        if ($required) fail('Please enter a phone number');
+        return '';
+    }
+    $digits = strlen((string) preg_replace('/\D/', '', $s));
+    if (!preg_match('/^\+?[\d\s().-]{6,23}$/', $s) || $digits < 6 || $digits > 15) fail('Please check the phone number');
+    return $s;
+}
+
+function idea_view(array $i): array
+{
+    return [
+        'id' => (int) $i['id'],
+        'body' => $i['body'],
+        'app' => $i['app'],
+        'priority' => (int) $i['priority'],
+        'status' => $i['status'],
+        'createdAt' => (int) $i['created_at'],
+        'updatedAt' => (int) $i['updated_at'],
+    ];
 }
 
 /**
@@ -723,6 +802,44 @@ switch ($action) {
         $db->commit();
         reply(['ok' => true]);
 
+    case 'save_contact':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $gid = (int) $group['id'];
+        $name = clean_text($in['name'] ?? '', 60);
+        if ($name === '') fail('Please enter a name');
+        $kind = in_array($in['kind'] ?? '', CONTACT_KINDS, true) ? $in['kind'] : 'other';
+        $phone = clean_phone($in['phone'] ?? '', true);
+        $phone2 = clean_phone($in['phone2'] ?? '', false);
+        $info = clean_text($in['info'] ?? '', 200);
+        $id = (int) ($in['id'] ?? 0);
+        if ($id) {
+            check_note_change(find_contact($db, $group, $id), $group, $me, $uid, $in['version'] ?? 0, 'contact');
+            $db->prepare('UPDATE se_contacts SET name = ?, kind = ?, phone = ?, phone2 = ?, info = ?, version = version + 1, updated_at = ? WHERE id = ?')
+                ->execute([$name, $kind, $phone, $phone2, $info, time(), $id]);
+        } else {
+            $st = $db->prepare('SELECT COUNT(*) FROM se_contacts WHERE group_id = ?');
+            $st->execute([$gid]);
+            if ((int) $st->fetchColumn() >= CONTACTS_PER_GROUP) fail('This group has too many contacts. Delete some old ones first.');
+            $db->prepare('INSERT INTO se_contacts (group_id, name, kind, phone, phone2, info, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+                ->execute([$gid, $name, $kind, $phone, $phone2, $info, $me, time(), time()]);
+        }
+        log_activity($db, $gid, $me, ['type' => $id ? 'contact_edit' : 'contact_add', 'name' => $name]);
+        bump($db, $gid);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'delete_contact':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $contact = find_contact($db, $group, $in['id'] ?? 0);
+        check_note_change($contact, $group, $me, $uid, $in['version'] ?? 0, 'contact');
+        $db->prepare('DELETE FROM se_contacts WHERE id = ?')->execute([$contact['id']]);
+        log_activity($db, (int) $group['id'], $me, ['type' => 'contact_delete', 'name' => $contact['name']]);
+        bump($db, (int) $group['id']);
+        $db->commit();
+        reply(['ok' => true]);
+
     case 'mentions':
         // Notes that tag the caller and that they haven't looked at yet, newest first.
         $st = $db->prepare('SELECT n.id, n.body, n.group_id, g.name AS group_name, g.emoji, COALESCE(u.name, b.name) AS by_name
@@ -871,6 +988,33 @@ switch ($action) {
             'devices' => (int) $u['devices'],
             'groups' => (int) $u['member_of'],
         ], $st->fetchAll()), 'limit' => ADMIN_LIST_LIMIT]);
+
+    case 'admin_ideas':
+        require_admin($user);
+        reply(['ideas' => array_map('idea_view', $db->query('SELECT * FROM admin_ideas ORDER BY id DESC LIMIT 500')->fetchAll())]);
+
+    case 'admin_save_idea':
+        require_admin($user);
+        $body = trim(str_replace(["\r\n", "\r"], "\n", (string) ($in['body'] ?? '')));
+        if ($body === '') fail('Please write your idea');
+        if (mb_strlen($body) > NOTE_MAX) fail('Ideas can be at most ' . NOTE_MAX . ' characters');
+        $app = in_array($in['app'] ?? '', IDEA_APPS, true) ? $in['app'] : 'spliteasy';
+        $priority = max(0, min(2, (int) ($in['priority'] ?? 1)));
+        $status = in_array($in['status'] ?? '', IDEA_STATUSES, true) ? $in['status'] : 'new';
+        $id = (int) ($in['id'] ?? 0);
+        if ($id) {
+            $db->prepare('UPDATE admin_ideas SET body = ?, app = ?, priority = ?, status = ?, updated_at = ? WHERE id = ?')
+                ->execute([$body, $app, $priority, $status, time(), $id]);
+        } else {
+            $db->prepare('INSERT INTO admin_ideas (body, app, priority, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+                ->execute([$body, $app, $priority, $status, time(), time()]);
+        }
+        reply(['ok' => true]);
+
+    case 'admin_delete_idea':
+        require_admin($user);
+        $db->prepare('DELETE FROM admin_ideas WHERE id = ?')->execute([(int) ($in['id'] ?? 0)]);
+        reply(['ok' => true]);
 
     default:
         fail('Unknown action');

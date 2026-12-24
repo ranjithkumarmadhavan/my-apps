@@ -15,6 +15,10 @@ const CATEGORIES = ['food', 'travel', 'stay', 'shopping', 'fun', 'bills', 'other
 const ACTIVITY_LIMIT = 100;
 const NOTE_MAX = 2000;
 const NOTES_PER_GROUP = 200;
+const CONTACTS_PER_GROUP = 100;
+const CONTACT_KINDS = ['driver', 'hotel', 'guide', 'food', 'emergency', 'other'];
+const IDEA_APPS = ['spliteasy', 'site', 'new', 'other'];
+const IDEA_STATUSES = ['new', 'planned', 'done'];
 const ADMIN_EMAILS = ['demo@spliteasy.test']; // the PHP has the real one
 const ADMIN_MEMBER = 0; // member id used for changes by the system admin, who is never a member
 const ADMIN_LIST_LIMIT = 200;
@@ -81,6 +85,8 @@ const db = {
   expenses: [], // { id, groupId, desc, currency, amount, date, category, splitType, seq, version, payers, shares, createdBy, updatedBy, createdAt, updatedAt, deleted }
   payments: [], // { id, groupId, from, to, currency, amount, date, note, createdBy, createdAt, deleted }
   notes: [], // { id, groupId, body, pinned, version, by, createdAt, updatedAt, tags: [{ m, by, at, seen }] }
+  contacts: [], // { id, groupId, name, kind, phone, phone2, info, version, by, createdAt, updatedAt }
+  ideas: [], // admin's idea board { id, body, app, priority, status, createdAt, updatedAt }
   activity: [], // { id, groupId, by, at, ...data }
   ids: {},
 };
@@ -305,7 +311,7 @@ function spliteasyDeleteUser(user) {
       .sort((a, b) => a.id - b.id)[0];
     if (heir) g.ownerId = heir.userId;
     else {
-      for (const k of ['members', 'expenses', 'payments', 'notes', 'activity']) db[k] = db[k].filter((x) => x.groupId !== g.id);
+      for (const k of ['members', 'expenses', 'payments', 'notes', 'contacts', 'activity']) db[k] = db[k].filter((x) => x.groupId !== g.id);
       db.groups = db.groups.filter((x) => x !== g);
     }
   }
@@ -399,6 +405,10 @@ function groupState(group, meId, uid) {
       .filter((n) => n.groupId === gid)
       .sort((a, b) => b.pinned - a.pinned || b.id - a.id)
       .map(({ groupId, tags, ...n }) => ({ ...n, mentions: tags.map((t) => t.m).sort((a, b) => a - b) })),
+    contacts: db.contacts
+      .filter((c) => c.groupId === gid)
+      .sort((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }) || a.id - b.id)
+      .map(({ groupId, ...c }) => c),
     activity: db.activity
       .filter((a) => a.groupId === gid)
       .sort((a, b) => b.id - a.id)
@@ -424,11 +434,29 @@ function findNote(group, id) {
 }
 
 /** Notes are changed by whoever added them, the group's creator or the system admin. */
-function checkNoteChange(note, group, me, uid, version) {
+function checkNoteChange(note, group, me, uid, version, what = 'note') {
   if (note.by !== me && group.ownerId !== uid && me !== ADMIN_MEMBER) {
-    fail('Only the person who added this note or the group creator can change it', 403);
+    fail(`Only the person who added this ${what} or the group creator can change it`, 403);
   }
-  if (note.version !== Number(version ?? 0)) fail('Someone else just changed this note. Close it to see their version.', 409);
+  if (note.version !== Number(version ?? 0)) fail(`Someone else just changed this ${what}. Close it to see their version.`, 409);
+}
+
+function findContact(group, id) {
+  const contact = db.contacts.find((c) => c.id === Number(id) && c.groupId === group.id);
+  if (!contact) fail('This contact was deleted by someone else', 409);
+  return contact;
+}
+
+/** A phone number as typed ("+91 98450 12345"): digits with spaces, dashes, dots or brackets. */
+function cleanPhone(value, required) {
+  const s = String(value ?? '').replace(/\s+/g, ' ').trim();
+  if (!s) {
+    if (required) fail('Please enter a phone number');
+    return '';
+  }
+  const digits = s.replace(/\D/g, '').length;
+  if (!/^\+?[\d\s().-]{6,23}$/.test(s) || digits < 6 || digits > 15) fail('Please check the phone number');
+  return s;
 }
 
 /**
@@ -529,7 +557,7 @@ function spliteasy(body, ctx) {
     case 'delete_group': {
       const [group] = membership(Number(body.id), uid);
       if (group.ownerId !== uid) fail('Only the person who created the group can delete it', 403);
-      for (const k of ['members', 'expenses', 'payments', 'notes', 'activity']) db[k] = db[k].filter((x) => x.groupId !== group.id);
+      for (const k of ['members', 'expenses', 'payments', 'notes', 'contacts', 'activity']) db[k] = db[k].filter((x) => x.groupId !== group.id);
       db.groups = db.groups.filter((g) => g !== group);
       return { ok: true };
     }
@@ -717,6 +745,39 @@ function spliteasy(body, ctx) {
       return { ok: true };
     }
 
+    case 'save_contact': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const name = cleanText(body.name, 60);
+      if (!name) fail('Please enter a name');
+      const kind = CONTACT_KINDS.includes(body.kind) ? body.kind : 'other';
+      const phone = cleanPhone(body.phone, true);
+      const phone2 = cleanPhone(body.phone2, false);
+      const info = cleanText(body.info, 200);
+      if (body.id) {
+        const c = findContact(group, body.id);
+        checkNoteChange(c, group, me, uid, body.version, 'contact');
+        Object.assign(c, { name, kind, phone, phone2, info, version: c.version + 1, updatedAt: now() });
+      } else {
+        if (db.contacts.filter((c) => c.groupId === group.id).length >= CONTACTS_PER_GROUP) {
+          fail('This group has too many contacts. Delete some old ones first.');
+        }
+        db.contacts.push({ id: nextId('contacts'), groupId: group.id, name, kind, phone, phone2, info, version: 1, by: me, createdAt: now(), updatedAt: now() });
+      }
+      logActivity(group.id, me, { type: body.id ? 'contact_edit' : 'contact_add', name });
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'delete_contact': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const c = findContact(group, body.id);
+      checkNoteChange(c, group, me, uid, body.version, 'contact');
+      db.contacts = db.contacts.filter((x) => x !== c);
+      logActivity(group.id, me, { type: 'contact_delete', name: c.name });
+      bump(group);
+      return { ok: true };
+    }
+
     case 'mentions': {
       const mine = new Set(db.members.filter((m) => m.userId === uid && !m.removed).map((m) => m.id));
       const found = db.notes.flatMap((n) => n.tags.filter((t) => mine.has(t.m) && !t.seen).map((t) => ({ n, t })));
@@ -852,6 +913,35 @@ function spliteasy(body, ctx) {
       return { users, limit: ADMIN_LIST_LIMIT };
     }
 
+    case 'admin_ideas': {
+      if (!isAdmin(user)) fail('Unknown action');
+      return { ideas: [...db.ideas].sort((a, b) => b.id - a.id).slice(0, 500) };
+    }
+
+    case 'admin_save_idea': {
+      if (!isAdmin(user)) fail('Unknown action');
+      const text = String(body.body ?? '').replace(/\r\n?/g, '\n').trim();
+      if (!text) fail('Please write your idea');
+      if ([...text].length > NOTE_MAX) fail(`Ideas can be at most ${NOTE_MAX} characters`);
+      const fields = {
+        body: text,
+        app: IDEA_APPS.includes(body.app) ? body.app : 'spliteasy',
+        priority: Math.max(0, Math.min(2, Math.trunc(Number(body.priority ?? 1)) || 0)),
+        status: IDEA_STATUSES.includes(body.status) ? body.status : 'new',
+        updatedAt: now(),
+      };
+      const idea = body.id && db.ideas.find((i) => i.id === Number(body.id));
+      if (idea) Object.assign(idea, fields);
+      else if (!body.id) db.ideas.push({ id: nextId('ideas'), createdAt: now(), ...fields });
+      return { ok: true };
+    }
+
+    case 'admin_delete_idea': {
+      if (!isAdmin(user)) fail('Unknown action');
+      db.ideas = db.ideas.filter((i) => i.id !== Number(body.id));
+      return { ok: true };
+    }
+
     default:
       fail('Unknown action');
   }
@@ -878,6 +968,16 @@ function seed() {
   spliteasy({ action: 'save_payment', groupId, from: arun, to: me, currency: 'INR', amount: 200000, date: '2026-10-04', note: 'Cash' }, ctx);
   spliteasy({ action: 'save_note', groupId, body: 'Villa: 4 Palm Lane, Anjuna. Check-in after 2 pm.\nMap: https://maps.google.com/?q=Anjuna+Beach', pinned: true }, ctx);
   spliteasy({ action: 'save_note', groupId, body: 'Scooter rental options: www.example.com/scooters. Carry your licence!' }, ctx);
+  add('Cab to Baga beach', 120000, [{ m: arun, a: 120000 }], everyone, { category: 'travel', date: '2026-10-03' });
+  add('Breakfast at the shack', 96000, [{ m: priya, a: 96000 }], everyone, { date: '2026-10-03' });
+  add('Sunset cruise', 320000, [{ m: me, a: 320000 }], everyone, { category: '', date: '2026-10-04' });
+  add('Souvenirs', 250000, [{ m: priya, a: 250000 }], [{ m: priya, w: 1 }], { category: 'shopping', date: '2026-10-04' });
+  spliteasy({ action: 'save_contact', groupId, name: 'Ravi (cab)', kind: 'driver', phone: '+91 98450 12345', info: 'Airport pickup at 6 am' }, ctx);
+  spliteasy({ action: 'save_contact', groupId, name: 'Palm Lane Villa', kind: 'hotel', phone: '0832 226 1234', phone2: '+91 99000 11223', info: 'Ask for Mr. Dsouza at the front desk' }, ctx);
+  db.ideas.push(
+    { id: nextId('ideas'), body: 'Receipt photos on expenses', app: 'spliteasy', priority: 2, status: 'planned', createdAt: now() - 86400, updatedAt: now() },
+    { id: nextId('ideas'), body: 'Recurring expenses for the flat rent', app: 'spliteasy', priority: 1, status: 'new', createdAt: now(), updatedAt: now() },
+  );
   db.users[0].emailVerified = true; // admin rights need a proven address
 
   const other = { cookie: null, setCookie: (v) => (other.cookie = v) };

@@ -3,6 +3,7 @@ import { api } from '../lib/api';
 import { navigate } from '../lib/router';
 import { allocate, formatMoney, toMajorString, toMinor } from '../lib/money';
 import { people, useGroup } from '../lib/useGroup';
+import { guessCategory } from '../lib/categories';
 import { Avatar, CATEGORY_LIST, ErrorText, Segmented, Spinner, TopBar, todayISO, useToast } from '../components/ui.jsx';
 import CurrencySelect from '../components/CurrencySelect.jsx';
 
@@ -64,6 +65,7 @@ function ExpenseForm({ state, existing, back }) {
   const [amountText, setAmountText] = useState(existing ? toMajorString(existing.amount, existing.currency) : '');
   const [date, setDate] = useState(existing?.date ?? todayISO());
   const [category, setCategory] = useState(existing?.category ?? '');
+  const [catAuto, setCatAuto] = useState(!existing?.category); // suggest from the description until picked by hand
   const [multiPay, setMultiPay] = useState(existing ? existing.payers.length > 1 : false);
   const [payer, setPayer] = useState(existing?.payers[0]?.m ?? (meId || members[0]?.id));
   const [paid, setPaid] = useState(() =>
@@ -199,7 +201,7 @@ function ExpenseForm({ state, existing, back }) {
         <form className="stack" onSubmit={save}>
           <label className="field">
             <span>Description</span>
-            <input required maxLength={80} placeholder="e.g. Dinner at Thalassa" value={desc} onChange={(e) => setDesc(e.target.value)} />
+            <input required maxLength={80} placeholder="e.g. Dinner at Thalassa" value={desc} onChange={(e) => (setDesc(e.target.value), catAuto && setCategory(guessCategory(e.target.value)))} />
           </label>
 
           <div className="field">
@@ -225,8 +227,10 @@ function ExpenseForm({ state, existing, back }) {
               <input type="date" required value={date} onChange={(e) => setDate(e.target.value)} />
             </label>
             <label className="field">
-              <span>Category</span>
-              <select value={category} onChange={(e) => setCategory(e.target.value)}>
+              <span>
+                Category{catAuto && category && <small className="muted"> · suggested</small>}
+              </span>
+              <select value={category} onChange={(e) => (setCategory(e.target.value), setCatAuto(false))}>
                 <option value="">None</option>
                 {CATEGORY_LIST.map((c) => (
                   <option key={c.id} value={c.id}>

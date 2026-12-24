@@ -110,7 +110,7 @@ function SignedIn({ user, setUser, path, query }) {
   if ((p = match('/new', path))) return <NewGroupScreen user={user} />;
   if ((p = match('/account', path))) return <AccountScreen user={user} onUser={setUser} />;
   if ((p = match('/join/:token', path))) return <JoinScreen token={p.token} user={user} />;
-  if ((p = match('/g/:id', path))) return <GroupScreen id={Number(p.id)} tab={query.get('tab') ?? 'expenses'} noteId={Number(query.get('note'))} user={user} />;
+  if ((p = match('/g/:id', path))) return <GroupScreen id={Number(p.id)} tab={query.get('tab') ?? 'expenses'} noteId={Number(query.get('note'))} view={query.get('view')} user={user} />;
   if ((p = match('/g/:id/expense/new', path))) return <ExpenseScreen groupId={Number(p.id)} user={user} />;
   if ((p = match('/g/:id/expense/:eid', path))) {
     return <ExpenseScreen groupId={Number(p.id)} expenseId={Number(p.eid)} user={user} />;

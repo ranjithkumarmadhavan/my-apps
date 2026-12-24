@@ -2,22 +2,32 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { linkify } from '../lib/links';
 import { splitTags, taggedIds, typingTag } from '../lib/mentions';
-import { linkProps } from '../lib/router';
+import { splitPhones } from '../lib/phone';
+import { linkProps, navigate } from '../lib/router';
 import { ADMIN_MEMBER, people } from '../lib/useGroup';
-import { ErrorText, Sheet, useToast } from '../components/ui.jsx';
+import { ErrorText, Segmented, Sheet, useToast } from '../components/ui.jsx';
+import ContactsView from './ContactsView.jsx';
 
 const NOTE_MAX = 2000;
 
 function NoteText({ text, tagged }) {
   return linkify(text).map((part, i) =>
     typeof part === 'string' ? (
-      splitTags(part, tagged).map((p, j) =>
-        typeof p === 'string' ? (
-          p
+      splitPhones(part).map((ph, k) =>
+        typeof ph !== 'string' ? (
+          <a key={`${i}-p${k}`} href={ph.href}>
+            {ph.phone}
+          </a>
         ) : (
-          <span key={`${i}-${j}`} className={`tag-name ${tagged.some((m) => m.isMe && p.ids.includes(m.id)) ? 'me' : ''}`}>
-            {p.tag}
-          </span>
+          splitTags(ph, tagged).map((p, j) =>
+            typeof p === 'string' ? (
+              p
+            ) : (
+              <span key={`${i}-${k}-${j}`} className={`tag-name ${tagged.some((m) => m.isMe && p.ids.includes(m.id)) ? 'me' : ''}`}>
+                {p.tag}
+              </span>
+            ),
+          )
         ),
       )
     ) : (
@@ -44,7 +54,29 @@ export function PinnedStrip({ state }) {
   );
 }
 
-export default function NotesTab({ state, noteId, reload, adding, onAddDone }) {
+/** Notes tab: notes, or the group's phone contacts. */
+export default function NotesTab({ state, view, ...rest }) {
+  const contacts = view === 'contacts';
+  const go = (v) => navigate(`/g/${state.group.id}?tab=notes${v === 'contacts' ? '&view=contacts' : ''}`, { replace: true });
+  return (
+    <>
+      <div className="sub-switch">
+        <Segmented
+          label="Notes or contacts"
+          value={contacts ? 'contacts' : 'notes'}
+          onChange={go}
+          options={[
+            { value: 'notes', label: `📝 Notes${state.notes?.length ? ` · ${state.notes.length}` : ''}` },
+            { value: 'contacts', label: `📇 Contacts${state.contacts?.length ? ` · ${state.contacts.length}` : ''}` },
+          ]}
+        />
+      </div>
+      {contacts ? <ContactsView state={state} {...rest} /> : <NotesList state={state} {...rest} />}
+    </>
+  );
+}
+
+function NotesList({ state, noteId, reload, adding, onAddDone }) {
   const toast = useToast();
   const { name, active } = people(state);
   const [editing, setEditing] = useState(null);

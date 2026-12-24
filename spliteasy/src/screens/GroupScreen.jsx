@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api } from '../lib/api';
 import { fullUrl, linkProps, navigate } from '../lib/router';
 import { balances, combine, formatMoney, settlePlan } from '../lib/money';
@@ -19,20 +19,46 @@ import {
 } from '../components/ui.jsx';
 import CurrencySelect from '../components/CurrencySelect.jsx';
 import NotesTab, { PinnedStrip } from './NotesTab.jsx';
+import InsightsTab from './InsightsTab.jsx';
 import { GROUP_EMOJIS } from './NewGroupScreen.jsx';
 
 const TABS = [
   { value: 'expenses', label: 'Expenses' },
   { value: 'balances', label: 'Balances' },
+  { value: 'insights', label: 'Insights' },
   { value: 'notes', label: 'Notes' },
   { value: 'people', label: 'People' },
   { value: 'activity', label: 'Activity' },
 ];
 
-export default function GroupScreen({ id, tab, noteId, user }) {
+export default function GroupScreen({ id, tab, noteId, view, user }) {
   const { state, error, offline, syncedAt, reload } = useGroup(id);
   const [settings, setSettings] = useState(false);
   const [addingNote, setAddingNote] = useState(false);
+  const contactsView = tab === 'notes' && view === 'contacts' && !noteId;
+
+  // Six tabs don't fit across a phone: the bar scrolls sideways, so keep the current tab in view.
+  useEffect(() => {
+    const bar = document.querySelector('.tabs-wrap .segmented');
+    const on = bar?.querySelector('.on');
+    if (!bar) return;
+    // Fade an edge while there are more tabs that way.
+    const edges = () => {
+      bar.classList.toggle('more-left', bar.scrollLeft > 4);
+      bar.classList.toggle('more-right', bar.scrollLeft + bar.clientWidth < bar.scrollWidth - 4);
+    };
+    edges();
+    if (on) {
+      const x = on.getBoundingClientRect().left - bar.getBoundingClientRect().left + bar.scrollLeft;
+      bar.scrollTo({ left: x - (bar.clientWidth - on.offsetWidth) / 2, behavior: 'smooth' });
+    }
+    bar.addEventListener('scroll', edges, { passive: true });
+    window.addEventListener('resize', edges);
+    return () => {
+      bar.removeEventListener('scroll', edges);
+      window.removeEventListener('resize', edges);
+    };
+  }, [tab, !state]);
 
   if (!state) {
     return (
@@ -117,14 +143,15 @@ export default function GroupScreen({ id, tab, noteId, user }) {
         {tab === 'expenses' && <PinnedStrip state={state} />}
         {tab === 'expenses' && <ExpensesTab state={state} reload={reload} />}
         {tab === 'balances' && <BalancesTab state={state} />}
-        {tab === 'notes' && <NotesTab state={state} noteId={noteId} reload={reload} adding={addingNote} onAddDone={() => setAddingNote(false)} />}
+        {tab === 'insights' && <InsightsTab state={state} />}
+        {tab === 'notes' && <NotesTab state={state} view={contactsView ? 'contacts' : 'notes'} noteId={noteId} reload={reload} adding={addingNote} onAddDone={() => setAddingNote(false)} />}
         {tab === 'people' && <PeopleTab state={state} reload={reload} />}
         {tab === 'activity' && <ActivityTab state={state} />}
       </main>
 
       {tab === 'notes' ? (
         <button className="fab" onClick={() => setAddingNote(true)}>
-          <span aria-hidden>+</span> Add note
+          <span aria-hidden>+</span> {contactsView ? 'Add contact' : 'Add note'}
         </button>
       ) : (
         <a className="fab" {...linkProps(`/g/${id}/expense/new`)}>
@@ -594,6 +621,12 @@ export function describeActivity(a, name, obj) {
       return `${who} pinned a note`;
     case 'note_unpin':
       return `${who} unpinned a note`;
+    case 'contact_add':
+      return `${who} added ${a.name} to contacts`;
+    case 'contact_edit':
+      return `${who} edited the contact ${a.name}`;
+    case 'contact_delete':
+      return `${who} removed ${a.name} from contacts`;
     case 'payment_delete':
       return `${who} deleted a payment: ${name(a.from)} → ${obj(a.to)} ${money}`;
     default:

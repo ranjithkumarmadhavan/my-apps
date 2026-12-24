@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import { linkProps, navigate } from '../lib/router';
 import { formatMoney } from '../lib/money';
-import { Avatar, ErrorText, Segmented, Spinner, TopBar } from '../components/ui.jsx';
+import { Avatar, ErrorText, Segmented, Sheet, Spinner, TopBar, useToast } from '../components/ui.jsx';
 
 // System admin dashboard. Only reachable when the server says user.isAdmin, and every admin_* action
 // is checked again on the server.
@@ -11,6 +11,7 @@ const TABS = [
   { value: 'overview', label: 'Overview' },
   { value: 'groups', label: 'Groups' },
   { value: 'people', label: 'People' },
+  { value: 'ideas', label: 'Ideas' },
 ];
 
 /** "My groups | Dashboard" switch at the top of the admin's home page. */
@@ -44,7 +45,7 @@ export default function AdminScreen({ tab, user }) {
         <HomeTabs value="admin" />
         <h1 className="page-title">Dashboard</h1>
         <Segmented label="Dashboard sections" value={tab} options={TABS} onChange={(t) => navigate(`/admin?tab=${t}`, { replace: true })} />
-        {tab === 'groups' ? <GroupsList /> : tab === 'people' ? <PeopleList /> : <Overview />}
+        {tab === 'groups' ? <GroupsList /> : tab === 'people' ? <PeopleList /> : tab === 'ideas' ? <IdeasBoard /> : <Overview />}
       </main>
     </>
   );
@@ -210,5 +211,242 @@ function PeopleList() {
         </li>
       ))}
     </SearchList>
+  );
+}
+
+// ---------- ideas board: the admin's own notes for future changes ----------
+
+const IDEA_APPS = [
+  { id: 'spliteasy', label: 'SplitEasy' },
+  { id: 'site', label: 'Apps site' },
+  { id: 'new', label: 'New app' },
+  { id: 'other', label: 'Other' },
+];
+const PRIORITIES = ['Low', 'Normal', 'High'];
+const STATUSES = [
+  { id: 'new', label: 'New' },
+  { id: 'planned', label: 'Planned' },
+  { id: 'done', label: 'Done' },
+];
+const appLabel = (id) => IDEA_APPS.find((a) => a.id === id)?.label ?? 'Other';
+const statusLabel = (id) => STATUSES.find((x) => x.id === id)?.label ?? 'New';
+
+function Chips({ label, options, value, onChange }) {
+  return (
+    <div className="tag-row" role="radiogroup" aria-label={label}>
+      {options.map((o) => (
+        <button key={o.id} type="button" role="radio" aria-checked={value === o.id} className={`chip ${value === o.id ? 'on' : ''}`} onClick={() => onChange(o.id)}>
+          {o.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** Open ideas as a list to paste into a chat with Claude. */
+function ideasForClaude(ideas) {
+  const day = new Date().toLocaleDateString('en-IN', { dateStyle: 'medium' });
+  const lines = [`Ideas for my apps (from the SplitEasy admin dashboard, ${day}):`];
+  for (const app of IDEA_APPS) {
+    const list = ideas.filter((i) => i.app === app.id);
+    if (!list.length) continue;
+    lines.push('', `## ${app.label}`);
+    list.forEach((i, n) => lines.push(`${n + 1}. [${PRIORITIES[i.priority]} priority, ${statusLabel(i.status).toLowerCase()}] ${i.body.replace(/\n+/g, ' / ')}`));
+  }
+  return lines.join('\n');
+}
+
+function IdeasBoard() {
+  const toast = useToast();
+  const [ideas, setIdeas] = useState(null);
+  const [error, setError] = useState('');
+  const [show, setShow] = useState('open');
+  const [draft, setDraft] = useState({ body: '', app: 'spliteasy', priority: 1 });
+  const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState(null);
+  const [copyText, setCopyText] = useState(null);
+
+  const load = () =>
+    api('admin_ideas')
+      .then((d) => (setIdeas(d.ideas), setError('')))
+      .catch((e) => setError(e.message));
+  useEffect(() => {
+    load();
+  }, []);
+
+  async function save(idea, msg) {
+    try {
+      await api('admin_save_idea', idea);
+      if (msg) toast(msg);
+      await load();
+      return true;
+    } catch (e) {
+      toast(e.message, 'err');
+      return false;
+    }
+  }
+
+  async function add(e) {
+    e.preventDefault();
+    setBusy(true);
+    if (await save(draft, 'Idea saved')) setDraft({ ...draft, body: '' });
+    setBusy(false);
+  }
+
+  if (!ideas) return error ? <ErrorText error={error} /> : <Spinner />;
+  const rank = (a, b) => b.priority - a.priority || (a.status === 'planned' ? -1 : 0) - (b.status === 'planned' ? -1 : 0) || b.id - a.id;
+  const open = ideas.filter((i) => i.status !== 'done').sort(rank);
+  const done = ideas.filter((i) => i.status === 'done').sort((a, b) => b.updatedAt - a.updatedAt);
+  const list = show === 'done' ? done : open;
+
+  async function copyAll() {
+    const text = ideasForClaude(open);
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(`Copied ${open.length} ${open.length === 1 ? 'idea' : 'ideas'}. Paste them into Claude.`);
+    } catch {
+      setCopyText(text);
+    }
+  }
+
+  return (
+    <div className="ideas">
+      <form className="idea-add" onSubmit={add}>
+        <textarea
+          rows={2}
+          maxLength={2000}
+          placeholder="Got an idea? Jot it down…"
+          aria-label="New idea"
+          value={draft.body}
+          onChange={(e) => setDraft({ ...draft, body: e.target.value })}
+          onKeyDown={(e) => (e.ctrlKey || e.metaKey) && e.key === 'Enter' && add(e)}
+        />
+        <div className="idea-add-row">
+          <Chips label="App" options={IDEA_APPS} value={draft.app} onChange={(app) => setDraft({ ...draft, app })} />
+          <Chips
+            label="Priority"
+            options={PRIORITIES.map((label, id) => ({ id, label }))}
+            value={draft.priority}
+            onChange={(priority) => setDraft({ ...draft, priority })}
+          />
+        </div>
+        <button className="btn primary" disabled={busy || !draft.body.trim()}>
+          Add idea
+        </button>
+      </form>
+
+      <div className="ideas-head">
+        <Segmented
+          label="Which ideas"
+          value={show}
+          onChange={setShow}
+          options={[
+            { value: 'open', label: `Open · ${open.length}` },
+            { value: 'done', label: `Done · ${done.length}` },
+          ]}
+        />
+        <button type="button" className="btn small" onClick={copyAll} disabled={!open.length}>
+          📋 Copy for Claude
+        </button>
+      </div>
+
+      {!list.length ? (
+        <p className="muted">{show === 'done' ? 'Nothing finished yet.' : 'No open ideas. Add one above.'}</p>
+      ) : (
+        <ul className="notes">
+          {list.map((i) => (
+            <li key={i.id} className={`note-card idea p${i.priority} ${i.status}`}>
+              <p className="note-body">{i.body}</p>
+              <div className="note-foot">
+                <span className="idea-meta">
+                  <span className="pill">{appLabel(i.app)}</span>
+                  {i.priority !== 1 && <span className={`pill prio-${i.priority}`}>{PRIORITIES[i.priority]}</span>}
+                  {i.status === 'planned' && <span className="pill planned">Planned</span>}
+                  <span className="muted small">{new Date(i.createdAt * 1000).toLocaleDateString('en-IN', { dateStyle: 'medium' })}</span>
+                </span>
+                <span className="note-actions">
+                  {i.status === 'new' && (
+                    <button type="button" className="link-btn" onClick={() => save({ ...i, status: 'planned' })}>
+                      Plan
+                    </button>
+                  )}
+                  <button type="button" className="link-btn" onClick={() => save({ ...i, status: i.status === 'done' ? 'new' : 'done' }, i.status === 'done' ? 'Reopened' : 'Marked done')}>
+                    {i.status === 'done' ? 'Reopen' : 'Done'}
+                  </button>
+                  <button type="button" className="link-btn" onClick={() => setEditing(i)}>
+                    Edit
+                  </button>
+                </span>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {editing && <IdeaSheet idea={editing} save={save} reload={load} onClose={() => setEditing(null)} />}
+      {copyText && (
+        <Sheet title="Copy for Claude" onClose={() => setCopyText(null)}>
+          <p className="muted small">Select all of this and copy it.</p>
+          <textarea readOnly rows={12} value={copyText} onFocus={(e) => e.target.select()} autoFocus />
+        </Sheet>
+      )}
+    </div>
+  );
+}
+
+function IdeaSheet({ idea, save, reload, onClose }) {
+  const toast = useToast();
+  const [f, setF] = useState(idea);
+  const [busy, setBusy] = useState(false);
+  return (
+    <Sheet title="Edit idea" onClose={onClose}>
+      <form
+        className="stack"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          setBusy(true);
+          if (await save(f, 'Idea saved')) onClose();
+          else setBusy(false);
+        }}
+      >
+        <label className="field">
+          <span>Idea</span>
+          <textarea required rows={5} maxLength={2000} value={f.body} onChange={(e) => setF({ ...f, body: e.target.value })} />
+        </label>
+        <div className="field">
+          <span>App</span>
+          <Chips label="App" options={IDEA_APPS} value={f.app} onChange={(app) => setF({ ...f, app })} />
+        </div>
+        <div className="field">
+          <span>Priority</span>
+          <Chips label="Priority" options={PRIORITIES.map((label, id) => ({ id, label }))} value={f.priority} onChange={(priority) => setF({ ...f, priority })} />
+        </div>
+        <div className="field">
+          <span>Status</span>
+          <Chips label="Status" options={STATUSES} value={f.status} onChange={(status) => setF({ ...f, status })} />
+        </div>
+        <button className="btn primary" disabled={busy || !f.body.trim()}>
+          Save
+        </button>
+        <button
+          type="button"
+          className="btn danger"
+          disabled={busy}
+          onClick={async () => {
+            if (!window.confirm('Delete this idea?')) return;
+            try {
+              await api('admin_delete_idea', { id: idea.id });
+              toast('Idea deleted');
+              reload();
+              onClose();
+            } catch (e) {
+              toast(e.message, 'err');
+            }
+          }}
+        >
+          Delete idea
+        </button>
+      </form>
+    </Sheet>
   );
 }
