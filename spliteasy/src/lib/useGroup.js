@@ -2,9 +2,10 @@
 // visible, but the server only sends data when the group's version has changed.
 // The last loaded state is kept on the device, so the group shows instantly and stays readable
 // offline (`offline` + `syncedAt` tell the screen it's looking at the saved copy).
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
 import { cacheGet, cacheSet } from './offlineCache';
+import { applyOutbox, flush, pendingCount, useOutbox } from './outbox';
 
 const POLL_MS = 4000;
 export const ADMIN_MEMBER = 0; // "by" id of changes made by the system admin, who is never a member
@@ -22,6 +23,7 @@ export function useGroup(id) {
   const load = useCallback(
     async (force = false) => {
       try {
+        if (pendingCount()) await flush(); // send changes made offline before asking for the latest
         const d = await api('group', force || version.current === null ? { id } : { id, since: version.current });
         fresh.current = true;
         if (!d.unchanged) {
@@ -61,14 +63,20 @@ export function useGroup(id) {
     const onVisible = () => document.visibilityState === 'visible' && load();
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('online', onVisible);
+    const onSynced = () => load(true);
+    window.addEventListener('spliteasy:synced', onSynced);
     return () => {
+      window.removeEventListener('spliteasy:synced', onSynced);
       clearInterval(t);
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('online', onVisible);
     };
   }, [load, key]);
 
-  return { state, error, offline, syncedAt, reload: () => load(true) };
+  // Changes still waiting to be sent are shown as if saved, marked `pending`.
+  const queue = useOutbox(id);
+  const merged = useMemo(() => applyOutbox(state, queue), [state, queue]);
+  return { state: merged, error, offline, syncedAt, queue, reload: () => load(true) };
 }
 
 /** Lookup helpers over a group state. */

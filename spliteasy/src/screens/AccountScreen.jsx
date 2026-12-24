@@ -6,6 +6,7 @@ import PasswordInput from '../components/PasswordInput.jsx';
 import CurrencySelect from '../components/CurrencySelect.jsx';
 import { InstallSection } from '../components/AppBars.jsx';
 import { cacheClear } from '../lib/offlineCache';
+import { flush, pendingCount, resetOutbox } from '../lib/outbox';
 
 export default function AccountScreen({ user, onUser }) {
   const toast = useToast();
@@ -44,8 +45,12 @@ export default function AccountScreen({ user, onUser }) {
   }
 
   async function signOut() {
+    if (pendingCount()) await flush();
+    const waiting = pendingCount();
+    if (waiting && !window.confirm(`${waiting} change${waiting === 1 ? " you made offline hasn't" : "s you made offline haven't"} reached the server yet. Signing out now loses ${waiting === 1 ? 'it' : 'them'}. Sign out anyway?`)) return;
     await auth('logout').catch(() => {});
     await cacheClear();
+    resetOutbox();
     onUser(null);
     navigate('/', { replace: true });
   }
@@ -147,6 +152,7 @@ function DeleteAccount({ user, onUser }) {
     try {
       await auth('delete_account', { confirm, password });
       await cacheClear();
+      resetOutbox();
       toast('Your account has been deleted');
       onUser(null);
       navigate('/', { replace: true });

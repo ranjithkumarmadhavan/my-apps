@@ -24,6 +24,10 @@ const CONTACTS_PER_GROUP = 100;
 const CONTACT_KINDS = ['driver', 'hotel', 'guide', 'food', 'emergency', 'other'];
 const IDEA_APPS = ['spliteasy', 'site', 'new', 'other'];
 const IDEA_STATUSES = ['new', 'planned', 'done'];
+const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick']; // optional trip tools, per group
+const CHECKLIST_MAX = 300;
+const PLAN_MAX = 300;
+const POLLS_MAX = 100;
 const ADMIN_MEMBER = 0; // member id used for changes by the system admin, who is never a member
 const ADMIN_LIST_LIMIT = 200;
 
@@ -156,6 +160,68 @@ const SPLITEASY_SCHEMA = [
         created_at INT NOT NULL,
         updated_at INT NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
+    // trip tools, kitty, closing a trip, safe retries of changes made offline (2026-12)
+    'ALTER TABLE se_groups ADD COLUMN features VARCHAR(100) NOT NULL DEFAULT \'\'',
+    'ALTER TABLE se_groups ADD COLUMN trip_start DATE NULL',
+    'ALTER TABLE se_groups ADD COLUMN trip_end DATE NULL',
+    'ALTER TABLE se_groups ADD COLUMN budget VARCHAR(1000) NOT NULL DEFAULT \'\'',
+    'ALTER TABLE se_groups ADD COLUMN kitty_holder INT UNSIGNED NULL',
+    'ALTER TABLE se_groups ADD COLUMN closed_at INT NOT NULL DEFAULT 0',
+    'ALTER TABLE se_expenses ADD COLUMN kitty TINYINT(1) NOT NULL DEFAULT 0',
+    'ALTER TABLE se_expenses ADD COLUMN client_id CHAR(36) NULL',
+    'ALTER TABLE se_expenses ADD UNIQUE KEY uniq_client (group_id, client_id)',
+    'ALTER TABLE se_payments ADD COLUMN kind VARCHAR(12) NOT NULL DEFAULT \'\'',
+    'ALTER TABLE se_payments ADD COLUMN client_id CHAR(36) NULL',
+    'ALTER TABLE se_payments ADD UNIQUE KEY uniq_client (group_id, client_id)',
+    'CREATE TABLE IF NOT EXISTS se_checklist (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        group_id INT UNSIGNED NOT NULL,
+        text VARCHAR(120) NOT NULL,
+        kind VARCHAR(8) NOT NULL,
+        assignee INT UNSIGNED NULL,
+        done TINYINT(1) NOT NULL DEFAULT 0,
+        done_by INT UNSIGNED NULL,
+        created_by INT UNSIGNED NOT NULL,
+        created_at INT NOT NULL,
+        updated_at INT NOT NULL,
+        INDEX (group_id),
+        FOREIGN KEY (group_id) REFERENCES se_groups(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
+    'CREATE TABLE IF NOT EXISTS se_plan (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        group_id INT UNSIGNED NOT NULL,
+        day DATE NOT NULL,
+        time CHAR(5) NOT NULL DEFAULT \'\',
+        title VARCHAR(100) NOT NULL,
+        place VARCHAR(200) NOT NULL DEFAULT \'\',
+        contact_id INT UNSIGNED NULL,
+        details VARCHAR(500) NOT NULL DEFAULT \'\',
+        version INT UNSIGNED NOT NULL DEFAULT 1,
+        created_by INT UNSIGNED NOT NULL,
+        created_at INT NOT NULL,
+        updated_at INT NOT NULL,
+        INDEX (group_id, day),
+        FOREIGN KEY (group_id) REFERENCES se_groups(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
+    'CREATE TABLE IF NOT EXISTS se_polls (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        group_id INT UNSIGNED NOT NULL,
+        question VARCHAR(120) NOT NULL,
+        options TEXT NOT NULL,
+        multi TINYINT(1) NOT NULL DEFAULT 0,
+        closed TINYINT(1) NOT NULL DEFAULT 0,
+        created_by INT UNSIGNED NOT NULL,
+        created_at INT NOT NULL,
+        INDEX (group_id),
+        FOREIGN KEY (group_id) REFERENCES se_groups(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
+    'CREATE TABLE IF NOT EXISTS se_poll_votes (
+        poll_id INT UNSIGNED NOT NULL,
+        member_id INT UNSIGNED NOT NULL,
+        choice TINYINT UNSIGNED NOT NULL,
+        PRIMARY KEY (poll_id, member_id, choice),
+        FOREIGN KEY (poll_id) REFERENCES se_polls(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB',
 ];
 
 $in = input();
@@ -322,6 +388,7 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
             'date' => $e['spent_on'],
             'category' => $e['category'],
             'splitType' => $e['split_type'],
+            'kitty' => (bool) $e['kitty'],
             'seq' => (int) $e['seq'],
             'version' => (int) $e['version'],
             'createdBy' => (int) $e['created_by'],
@@ -352,6 +419,7 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
         'amount' => (int) $p['amount'],
         'date' => $p['paid_on'],
         'note' => $p['note'],
+        'kind' => $p['kind'],
         'createdBy' => (int) $p['created_by'],
         'createdAt' => (int) $p['created_at'],
     ], $st->fetchAll());
@@ -391,6 +459,56 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
         'updatedAt' => (int) $c['updated_at'],
     ], $st->fetchAll());
 
+    $st = $db->prepare('SELECT * FROM se_checklist WHERE group_id = ? ORDER BY id');
+    $st->execute([$gid]);
+    $checklist = array_map(fn ($c) => [
+        'id' => (int) $c['id'],
+        'text' => $c['text'],
+        'kind' => $c['kind'],
+        'assignee' => $c['assignee'] === null ? null : (int) $c['assignee'],
+        'done' => (bool) $c['done'],
+        'doneBy' => $c['done_by'] === null ? null : (int) $c['done_by'],
+        'by' => (int) $c['created_by'],
+    ], $st->fetchAll());
+
+    $st = $db->prepare('SELECT * FROM se_plan WHERE group_id = ? ORDER BY day, time, id');
+    $st->execute([$gid]);
+    $plan = array_map(fn ($p) => [
+        'id' => (int) $p['id'],
+        'day' => $p['day'],
+        'time' => $p['time'],
+        'title' => $p['title'],
+        'place' => $p['place'],
+        'contactId' => $p['contact_id'] === null ? null : (int) $p['contact_id'],
+        'details' => $p['details'],
+        'version' => (int) $p['version'],
+        'by' => (int) $p['created_by'],
+    ], $st->fetchAll());
+
+    $st = $db->prepare('SELECT * FROM se_polls WHERE group_id = ? ORDER BY id DESC');
+    $st->execute([$gid]);
+    $polls = [];
+    foreach ($st->fetchAll() as $p) {
+        $options = json_decode($p['options'], true) ?: [];
+        $polls[(int) $p['id']] = [
+            'id' => (int) $p['id'],
+            'question' => $p['question'],
+            'options' => $options,
+            'multi' => (bool) $p['multi'],
+            'closed' => (bool) $p['closed'],
+            'by' => (int) $p['created_by'],
+            'createdAt' => (int) $p['created_at'],
+            'votes' => array_fill(0, count($options), []),
+        ];
+    }
+    $st = $db->prepare('SELECT v.* FROM se_poll_votes v JOIN se_polls p ON p.id = v.poll_id WHERE p.group_id = ? ORDER BY v.member_id');
+    $st->execute([$gid]);
+    foreach ($st->fetchAll() as $v) {
+        $pid = (int) $v['poll_id'];
+        $c = (int) $v['choice'];
+        if (isset($polls[$pid]['votes'][$c])) $polls[$pid]['votes'][$c][] = (int) $v['member_id'];
+    }
+
     $st = $db->prepare('SELECT * FROM se_activity WHERE group_id = ? ORDER BY id DESC LIMIT ' . ACTIVITY_LIMIT);
     $st->execute([$gid]);
     $activity = array_map(fn ($a) => [
@@ -410,6 +528,12 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
             'isOwner' => (int) $group['owner_id'] === $uid,
             'version' => (int) $group['version'],
             'seq' => (int) $group['seq'],
+            'features' => group_features($group),
+            'tripStart' => $group['trip_start'],
+            'tripEnd' => $group['trip_end'],
+            'budget' => json_decode($group['budget'] ?: '{}') ?: (object) [],
+            'kittyHolder' => $group['kitty_holder'] === null ? null : (int) $group['kitty_holder'],
+            'closedAt' => (int) $group['closed_at'],
         ],
         'meId' => $meId,
         'members' => $members,
@@ -417,6 +541,9 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
         'payments' => $payments,
         'notes' => $notes,
         'contacts' => $contacts,
+        'checklist' => $checklist,
+        'plan' => $plan,
+        'polls' => array_values($polls),
         'activity' => $activity,
     ];
 }
@@ -470,6 +597,68 @@ function clean_phone($value, bool $required): string
     return $s;
 }
 
+function group_features(array $group): array
+{
+    return array_values(array_intersect(FEATURES, explode(',', (string) $group['features'])));
+}
+
+/** The id a phone gives a change it made, so a retry after a dropped connection never saves it twice. */
+function client_id($value): ?string
+{
+    $s = strtolower((string) ($value ?? ''));
+    return preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/', $s) ? $s : null;
+}
+
+/** Money still in the kitty: what was put in minus what was spent from it (group currency). */
+function kitty_left(PDO $db, array $group): int
+{
+    $st = $db->prepare("SELECT COALESCE(SUM(amount), 0) FROM se_payments WHERE group_id = ? AND deleted = 0 AND kind = 'kitty_in' AND currency = ?");
+    $st->execute([$group['id'], $group['currency']]);
+    $in = (int) $st->fetchColumn();
+    $st = $db->prepare('SELECT COALESCE(SUM(amount), 0) FROM se_expenses WHERE group_id = ? AND deleted = 0 AND kitty = 1 AND currency = ?');
+    $st->execute([$group['id'], $group['currency']]);
+    return $in - (int) $st->fetchColumn();
+}
+
+function optional_date($value): ?string
+{
+    $s = trim((string) ($value ?? ''));
+    return $s === '' ? null : valid_date($s);
+}
+
+function valid_time($value): string
+{
+    $s = trim((string) ($value ?? ''));
+    if ($s !== '' && !preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $s)) fail('Please check the time');
+    return $s;
+}
+
+/** Multi-line text up to $max characters, line breaks kept. */
+function long_text($value, int $max, string $what): string
+{
+    $s = trim(str_replace(["\r\n", "\r"], "\n", (string) ($value ?? '')));
+    if (mb_strlen($s) > $max) fail("$what can be at most $max characters");
+    return $s;
+}
+
+/** Polls are closed or deleted by whoever made them, the group's creator or the system admin. */
+function check_manager(array $row, array $group, int $me, int $uid, string $what): void
+{
+    if ((int) $row['created_by'] !== $me && (int) $group['owner_id'] !== $uid && $me !== ADMIN_MEMBER) {
+        fail("Only the person who made this $what or the group creator can do that", 403);
+    }
+}
+
+/** A row of one of our per-group tables, or 409 when someone else deleted it. */
+function find_row(PDO $db, string $table, array $group, $id, string $gone): array
+{
+    $st = $db->prepare("SELECT * FROM $table WHERE id = ? AND group_id = ?"); // $table is always a literal from this file
+    $st->execute([(int) $id, $group['id']]);
+    $row = $st->fetch();
+    if (!$row) fail($gone, 409);
+    return $row;
+}
+
 function idea_view(array $i): array
 {
     return [
@@ -519,7 +708,7 @@ function check_people(array $list, string $key, array $memberIds, string $what):
 
 switch ($action) {
     case 'groups':
-        $st = $db->prepare('SELECT g.id, g.name, g.emoji, g.currency, g.updated_at, m.id AS me,
+        $st = $db->prepare('SELECT g.id, g.name, g.emoji, g.currency, g.updated_at, g.closed_at, m.id AS me,
             (SELECT COUNT(*) FROM se_members x WHERE x.group_id = g.id AND x.removed = 0) AS members
             FROM se_members m JOIN se_groups g ON g.id = m.group_id
             WHERE m.user_id = ? AND m.removed = 0 ORDER BY g.updated_at DESC');
@@ -531,6 +720,7 @@ switch ($action) {
             'currency' => $g['currency'],
             'members' => (int) $g['members'],
             'updatedAt' => (int) $g['updated_at'],
+            'closedAt' => (int) $g['closed_at'],
             'net' => (object) member_net($db, (int) $g['id'], (int) $g['me']),
         ], $st->fetchAll());
         reply(['groups' => $groups]);
@@ -662,8 +852,20 @@ switch ($action) {
         $type = (string) ($in['splitType'] ?? '');
         if ($desc === '') fail('Please add a description');
         if ($currency === '') fail('Unknown currency');
+        $kitty = !empty($in['kitty']);
 
         $id = (int) ($in['id'] ?? 0);
+        $cid = $id ? null : client_id($in['clientId'] ?? null);
+        if ($cid) {
+            // Sent again after a dropped connection: it's already saved.
+            $st = $db->prepare('SELECT id FROM se_expenses WHERE group_id = ? AND client_id = ?');
+            $st->execute([$gid, $cid]);
+            $saved = $st->fetchColumn();
+            if ($saved) {
+                $db->commit();
+                reply(['expenseId' => (int) $saved]);
+            }
+        }
         $existing = null;
         if ($id) {
             $st = $db->prepare('SELECT * FROM se_expenses WHERE id = ? AND group_id = ? AND deleted = 0');
@@ -680,19 +882,31 @@ switch ($action) {
             if (!is_int($p['a']) || $p['a'] <= 0) fail('Each payer needs an amount');
         }
         if (array_sum(array_column($payers, 'a')) !== $amount) fail('What each person paid must add up to the total');
+        if ($kitty) {
+            if ($group['kitty_holder'] === null) fail('Choose who holds the kitty first');
+            $holders = [(int) $group['kitty_holder']];
+            if ($existing && $existing['kitty']) {
+                // An older kitty expense stays with whoever held the kitty back then.
+                $st = $db->prepare('SELECT member_id FROM se_expense_payers WHERE expense_id = ?');
+                $st->execute([$id]);
+                $holders = array_merge($holders, array_map('intval', $st->fetchAll(PDO::FETCH_COLUMN)));
+            }
+            if (count($payers) !== 1 || !in_array($payers[0]['m'], $holders, true)) fail('A kitty expense is paid by the kitty holder');
+            if ($currency !== $group['currency']) fail('The kitty is kept in ' . $group['currency']);
+        }
         $split = check_people((array) ($in['split'] ?? []), 'w', $allowed, 'this is split with');
         $seq = $existing ? (int) $existing['seq'] : (int) $group['seq'];
         $shares = allocate($amount, $type, $split, $seq);
 
         $now = time();
         if ($existing) {
-            $db->prepare('UPDATE se_expenses SET description = ?, currency = ?, amount = ?, spent_on = ?, category = ?, split_type = ?, version = version + 1, updated_by = ?, updated_at = ? WHERE id = ?')
-                ->execute([$desc, $currency, $amount, $date, $category, $type, $me, $now, $id]);
+            $db->prepare('UPDATE se_expenses SET description = ?, currency = ?, amount = ?, spent_on = ?, category = ?, split_type = ?, kitty = ?, version = version + 1, updated_by = ?, updated_at = ? WHERE id = ?')
+                ->execute([$desc, $currency, $amount, $date, $category, $type, $kitty ? 1 : 0, $me, $now, $id]);
             $db->prepare('DELETE FROM se_expense_payers WHERE expense_id = ?')->execute([$id]);
             $db->prepare('DELETE FROM se_expense_shares WHERE expense_id = ?')->execute([$id]);
         } else {
-            $db->prepare('INSERT INTO se_expenses (group_id, description, currency, amount, spent_on, category, split_type, seq, created_by, updated_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-                ->execute([$gid, $desc, $currency, $amount, $date, $category, $type, $seq, $me, $me, $now, $now]);
+            $db->prepare('INSERT INTO se_expenses (group_id, description, currency, amount, spent_on, category, split_type, kitty, client_id, seq, created_by, updated_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+                ->execute([$gid, $desc, $currency, $amount, $date, $category, $type, $kitty ? 1 : 0, $cid, $seq, $me, $me, $now, $now]);
             $id = (int) $db->lastInsertId();
             $db->prepare('UPDATE se_groups SET seq = seq + 1 WHERE id = ?')->execute([$gid]);
         }
@@ -723,21 +937,38 @@ switch ($action) {
         $db->beginTransaction();
         [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
         $gid = (int) $group['id'];
+        $cid = client_id($in['clientId'] ?? null);
+        if ($cid) {
+            $st = $db->prepare('SELECT id FROM se_payments WHERE group_id = ? AND client_id = ?');
+            $st->execute([$gid, $cid]);
+            $saved = $st->fetchColumn();
+            if ($saved) {
+                $db->commit();
+                reply(['paymentId' => (int) $saved]);
+            }
+        }
+        $kind = (string) ($in['kind'] ?? '');
+        if (!in_array($kind, ['', 'kitty_in'], true)) fail('Unknown kind of payment');
         $active = member_ids($db, $gid, true);
         $from = $in['from'] ?? null;
         $to = $in['to'] ?? null;
-        if (!is_int($from) || !is_int($to) || !in_array($from, $active, true) || !in_array($to, $active, true) || $from === $to) {
+        // Money into the kitty goes to its holder, who may also be putting in their own share.
+        if (!is_int($from) || !is_int($to) || !in_array($from, $active, true) || !in_array($to, $active, true) || ($from === $to && $kind === '')) {
             fail('Please choose who paid whom');
         }
         $currency = clean_currency($in['currency'] ?? '');
         if ($currency === '') fail('Unknown currency');
+        if ($kind === 'kitty_in') {
+            if ($group['kitty_holder'] === null || $to !== (int) $group['kitty_holder']) fail('Money for the kitty goes to the kitty holder');
+            if ($currency !== $group['currency']) fail('The kitty is kept in ' . $group['currency']);
+        }
         $amount = valid_amount($in['amount'] ?? null);
         $date = valid_date($in['date'] ?? '');
         $note = clean_text($in['note'] ?? '', 80);
-        $db->prepare('INSERT INTO se_payments (group_id, from_member, to_member, currency, amount, paid_on, note, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-            ->execute([$gid, $from, $to, $currency, $amount, $date, $note, $me, time()]);
+        $db->prepare('INSERT INTO se_payments (group_id, from_member, to_member, currency, amount, paid_on, note, kind, client_id, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$gid, $from, $to, $currency, $amount, $date, $note, $kind, $cid, $me, time()]);
         $pid = (int) $db->lastInsertId();
-        log_activity($db, $gid, $me, ['type' => 'payment_add', 'from' => $from, 'to' => $to, 'currency' => $currency, 'amount' => $amount]);
+        log_activity($db, $gid, $me, ['type' => 'payment_add', 'kind' => $kind, 'from' => $from, 'to' => $to, 'currency' => $currency, 'amount' => $amount]);
         bump($db, $gid);
         $db->commit();
         reply(['paymentId' => $pid]);
@@ -750,7 +981,7 @@ switch ($action) {
         $p = $st->fetch();
         if (!$p) fail('This payment was already deleted', 409);
         $db->prepare('UPDATE se_payments SET deleted = 1 WHERE id = ?')->execute([$p['id']]);
-        log_activity($db, (int) $group['id'], $me, ['type' => 'payment_delete', 'from' => (int) $p['from_member'], 'to' => (int) $p['to_member'], 'currency' => $p['currency'], 'amount' => (int) $p['amount']]);
+        log_activity($db, (int) $group['id'], $me, ['type' => 'payment_delete', 'kind' => $p['kind'], 'from' => (int) $p['from_member'], 'to' => (int) $p['to_member'], 'currency' => $p['currency'], 'amount' => (int) $p['amount']]);
         bump($db, (int) $group['id']);
         $db->commit();
         reply(['ok' => true]);
@@ -836,6 +1067,215 @@ switch ($action) {
         check_note_change($contact, $group, $me, $uid, $in['version'] ?? 0, 'contact');
         $db->prepare('DELETE FROM se_contacts WHERE id = ?')->execute([$contact['id']]);
         log_activity($db, (int) $group['id'], $me, ['type' => 'contact_delete', 'name' => $contact['name']]);
+        bump($db, (int) $group['id']);
+        $db->commit();
+        reply(['ok' => true]);
+
+    // ---------- trip tools ----------
+
+    case 'trip_settings':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $gid = (int) $group['id'];
+        $before = group_features($group);
+        $features = array_key_exists('features', $in) ? array_values(array_intersect(FEATURES, (array) $in['features'])) : $before;
+        $start = array_key_exists('tripStart', $in) ? optional_date($in['tripStart']) : $group['trip_start'];
+        $end = array_key_exists('tripEnd', $in) ? optional_date($in['tripEnd']) : $group['trip_end'];
+        if ($start && $end && $end < $start) fail("The trip can't end before it starts");
+        if ($start && $end && (strtotime($end) - strtotime($start)) > 366 * 86400) fail('A trip can be at most a year long');
+        $budget = $group['budget'];
+        if (array_key_exists('budget', $in)) {
+            $b = (array) $in['budget'];
+            $total = $b['total'] ?? 0;
+            if (!is_int($total) || $total < 0 || $total > MAX_AMOUNT) fail('Please check the budget');
+            $cats = [];
+            foreach ((array) ($b['cats'] ?? []) as $c => $v) {
+                if (!in_array($c, CATEGORIES, true)) continue;
+                if (!is_int($v) || $v < 0 || $v > MAX_AMOUNT) fail('Please check the category budgets');
+                if ($v > 0) $cats[$c] = $v;
+            }
+            $budget = json_encode(['total' => $total, 'cats' => (object) $cats]);
+        }
+        $holder = $group['kitty_holder'] === null ? null : (int) $group['kitty_holder'];
+        $newHolder = $holder;
+        if (array_key_exists('kittyHolder', $in) && $in['kittyHolder'] !== $holder) {
+            $h = $in['kittyHolder'];
+            if (!is_int($h) || !in_array($h, member_ids($db, $gid, true), true)) fail('Please choose who holds the kitty');
+            $newHolder = $h;
+            $left = $holder === null ? 0 : kitty_left($db, $group);
+            if ($left > 0) {
+                // The old holder hands the cash over: recorded as a payment so everyone's balance stays right.
+                $db->prepare("INSERT INTO se_payments (group_id, from_member, to_member, currency, amount, paid_on, note, kind, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 'Kitty handed over', 'kitty_move', ?, ?)")
+                    ->execute([$gid, $holder, $newHolder, $group['currency'], $left, date('Y-m-d'), $me, time()]);
+            }
+            log_activity($db, $gid, $me, ['type' => 'kitty_holder', 'holder' => $newHolder, 'from' => $holder, 'currency' => $group['currency'], 'amount' => $left]);
+        }
+        $db->prepare('UPDATE se_groups SET features = ?, trip_start = ?, trip_end = ?, budget = ?, kitty_holder = ? WHERE id = ?')
+            ->execute([implode(',', $features), $start, $end, $budget, $newHolder, $gid]);
+        $on = array_values(array_diff($features, $before));
+        $off = array_values(array_diff($before, $features));
+        if ($on || $off || $start !== $group['trip_start'] || $end !== $group['trip_end'] || $budget !== $group['budget']) {
+            log_activity($db, $gid, $me, ['type' => 'trip_tools', 'on' => $on, 'off' => $off]);
+        }
+        bump($db, $gid);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'close_group':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['id'] ?? 0), $uid, true);
+        $closed = !empty($in['closed']);
+        $db->prepare('UPDATE se_groups SET closed_at = ? WHERE id = ?')->execute([$closed ? time() : 0, $group['id']]);
+        log_activity($db, (int) $group['id'], $me, ['type' => $closed ? 'trip_close' : 'trip_reopen']);
+        bump($db, (int) $group['id']);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'save_item':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $gid = (int) $group['id'];
+        $text = clean_text($in['text'] ?? '', 120);
+        if ($text === '') fail('Please write the item');
+        $kind = ($in['kind'] ?? '') === 'todo' ? 'todo' : 'pack';
+        $assignee = $in['assignee'] ?? null;
+        if ($assignee !== null && (!is_int($assignee) || !in_array($assignee, member_ids($db, $gid, true), true))) fail("Please choose who it's for");
+        $id = (int) ($in['id'] ?? 0);
+        if ($id) {
+            find_row($db, 'se_checklist', $group, $id, 'This item was deleted by someone else');
+            $db->prepare('UPDATE se_checklist SET text = ?, kind = ?, assignee = ?, updated_at = ? WHERE id = ?')->execute([$text, $kind, $assignee, time(), $id]);
+        } else {
+            $st = $db->prepare('SELECT COUNT(*) FROM se_checklist WHERE group_id = ?');
+            $st->execute([$gid]);
+            if ((int) $st->fetchColumn() >= CHECKLIST_MAX) fail('The checklist is full. Delete some done items first.');
+            $db->prepare('INSERT INTO se_checklist (group_id, text, kind, assignee, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+                ->execute([$gid, $text, $kind, $assignee, $me, time(), time()]);
+        }
+        bump($db, $gid);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'toggle_item':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $item = find_row($db, 'se_checklist', $group, $in['id'] ?? 0, 'This item was deleted by someone else');
+        $done = !empty($in['done']);
+        $db->prepare('UPDATE se_checklist SET done = ?, done_by = ?, updated_at = ? WHERE id = ?')->execute([$done ? 1 : 0, $done ? $me : null, time(), $item['id']]);
+        bump($db, (int) $group['id']);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'delete_item':
+        $db->beginTransaction();
+        [$group] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $item = find_row($db, 'se_checklist', $group, $in['id'] ?? 0, 'This item was already deleted');
+        $db->prepare('DELETE FROM se_checklist WHERE id = ?')->execute([$item['id']]);
+        bump($db, (int) $group['id']);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'save_plan':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $gid = (int) $group['id'];
+        $day = valid_date($in['day'] ?? '');
+        $time = valid_time($in['time'] ?? '');
+        $title = clean_text($in['title'] ?? '', 100);
+        if ($title === '') fail("Please say what's planned");
+        $place = clean_text($in['place'] ?? '', 200);
+        $details = long_text($in['details'] ?? '', 500, 'Details');
+        $contact = $in['contactId'] ?? null;
+        if ($contact !== null) {
+            $st = $db->prepare('SELECT id FROM se_contacts WHERE id = ? AND group_id = ?');
+            $st->execute([is_int($contact) ? $contact : 0, $gid]);
+            $contact = $st->fetchColumn() ? (int) $contact : null;
+        }
+        $id = (int) ($in['id'] ?? 0);
+        if ($id) {
+            $row = find_row($db, 'se_plan', $group, $id, 'This plan was deleted by someone else');
+            if ((int) $row['version'] !== (int) ($in['version'] ?? 0)) fail('Someone else just changed this plan. Close it to see their version.', 409);
+            $db->prepare('UPDATE se_plan SET day = ?, time = ?, title = ?, place = ?, contact_id = ?, details = ?, version = version + 1, updated_at = ? WHERE id = ?')
+                ->execute([$day, $time, $title, $place, $contact, $details, time(), $id]);
+        } else {
+            $st = $db->prepare('SELECT COUNT(*) FROM se_plan WHERE group_id = ?');
+            $st->execute([$gid]);
+            if ((int) $st->fetchColumn() >= PLAN_MAX) fail('The plan is full. Delete some old items first.');
+            $db->prepare('INSERT INTO se_plan (group_id, day, time, title, place, contact_id, details, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+                ->execute([$gid, $day, $time, $title, $place, $contact, $details, $me, time(), time()]);
+        }
+        log_activity($db, $gid, $me, ['type' => $id ? 'plan_edit' : 'plan_add', 'title' => $title, 'day' => $day]);
+        bump($db, $gid);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'delete_plan':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $row = find_row($db, 'se_plan', $group, $in['id'] ?? 0, 'This plan was already deleted');
+        if ((int) $row['version'] !== (int) ($in['version'] ?? 0)) fail('Someone else just changed this plan. Close it to see their version.', 409);
+        $db->prepare('DELETE FROM se_plan WHERE id = ?')->execute([$row['id']]);
+        log_activity($db, (int) $group['id'], $me, ['type' => 'plan_delete', 'title' => $row['title'], 'day' => $row['day']]);
+        bump($db, (int) $group['id']);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'create_poll':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $gid = (int) $group['id'];
+        $question = clean_text($in['question'] ?? '', 120);
+        if ($question === '') fail('Please write the question');
+        $options = [];
+        foreach ((array) ($in['options'] ?? []) as $o) {
+            $o = clean_text($o, 60);
+            if ($o !== '' && !in_array(mb_strtolower($o), array_map('mb_strtolower', $options), true)) $options[] = $o;
+        }
+        if (count($options) < 2 || count($options) > 6) fail('A poll needs 2 to 6 different options');
+        $st = $db->prepare('SELECT COUNT(*) FROM se_polls WHERE group_id = ?');
+        $st->execute([$gid]);
+        if ((int) $st->fetchColumn() >= POLLS_MAX) fail('This group has too many polls. Delete some old ones first.');
+        $db->prepare('INSERT INTO se_polls (group_id, question, options, multi, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+            ->execute([$gid, $question, json_encode($options, JSON_UNESCAPED_UNICODE), empty($in['multi']) ? 0 : 1, $me, time()]);
+        log_activity($db, $gid, $me, ['type' => 'poll_add', 'question' => $question]);
+        bump($db, $gid);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'vote_poll':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        if ($me === ADMIN_MEMBER) fail("The system admin isn't a member, so can't vote", 403);
+        $poll = find_row($db, 'se_polls', $group, $in['id'] ?? 0, 'This poll was deleted');
+        if ($poll['closed']) fail('This poll is closed');
+        $count = count(json_decode($poll['options'], true) ?: []);
+        $choices = array_values(array_unique(array_filter((array) ($in['choices'] ?? []), fn ($c) => is_int($c) && $c >= 0 && $c < $count)));
+        if (!$poll['multi'] && count($choices) > 1) fail('Pick just one option');
+        $db->prepare('DELETE FROM se_poll_votes WHERE poll_id = ? AND member_id = ?')->execute([$poll['id'], $me]);
+        $ins = $db->prepare('INSERT INTO se_poll_votes (poll_id, member_id, choice) VALUES (?, ?, ?)');
+        foreach ($choices as $c) $ins->execute([$poll['id'], $me, $c]);
+        bump($db, (int) $group['id']);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'close_poll':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $poll = find_row($db, 'se_polls', $group, $in['id'] ?? 0, 'This poll was deleted');
+        check_manager($poll, $group, $me, $uid, 'poll');
+        $closed = !empty($in['closed']);
+        $db->prepare('UPDATE se_polls SET closed = ? WHERE id = ?')->execute([$closed ? 1 : 0, $poll['id']]);
+        log_activity($db, (int) $group['id'], $me, ['type' => $closed ? 'poll_close' : 'poll_reopen', 'question' => $poll['question']]);
+        bump($db, (int) $group['id']);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'delete_poll':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $poll = find_row($db, 'se_polls', $group, $in['id'] ?? 0, 'This poll was already deleted');
+        check_manager($poll, $group, $me, $uid, 'poll');
+        $db->prepare('DELETE FROM se_polls WHERE id = ?')->execute([$poll['id']]);
+        log_activity($db, (int) $group['id'], $me, ['type' => 'poll_delete', 'question' => $poll['question']]);
         bump($db, (int) $group['id']);
         $db->commit();
         reply(['ok' => true]);

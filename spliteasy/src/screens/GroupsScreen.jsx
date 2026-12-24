@@ -6,12 +6,14 @@ import { Avatar, ErrorText, NetSummary, Spinner, SyncNote, TopBar } from '../com
 import { cacheGet, cacheSet } from '../lib/offlineCache';
 import { InstallBanner } from '../components/AppBars.jsx';
 import { HomeTabs } from './AdminScreen.jsx';
+import { useOutbox } from '../lib/outbox';
 
 export default function GroupsScreen({ user }) {
   const [groups, setGroups] = useState(null);
   const [error, setError] = useState('');
   const [offline, setOffline] = useState(false);
   const [syncedAt, setSyncedAt] = useState(null);
+  const waiting = useOutbox().filter((x) => x.status === 'pending').length;
 
   useEffect(() => {
     let fresh = false;
@@ -60,6 +62,11 @@ export default function GroupsScreen({ user }) {
         <h1 className="page-title">Hi {user.name.split(' ')[0]}</h1>
         <InstallBanner />
         <SyncNote offline={offline} syncedAt={syncedAt} />
+        {waiting > 0 && (
+          <p className="sync-note" role="status">
+            <span aria-hidden>⏳</span> {waiting} {waiting === 1 ? 'change' : 'changes'} saved on this phone, waiting to sync. Totals update once {waiting === 1 ? "it's" : "they're"} sent.
+          </p>
+        )}
 
         {groups && (
           <section className="summary-cards">
@@ -115,29 +122,42 @@ export default function GroupsScreen({ user }) {
             </a>
           </div>
         )}
-        {groups && groups.length > 0 && (
-          <ul className="list">
-            {groups.map((g) => (
-              <li key={g.id}>
-                <a className="list-row" {...linkProps(`/g/${g.id}`)}>
-                  <span className="group-emoji" aria-hidden>
-                    {g.emoji}
-                  </span>
-                  <span className="row-main">
-                    <span className="row-title">{g.name}</span>
-                    <span className="row-sub">
-                      {g.members} {g.members === 1 ? 'person' : 'people'}
-                    </span>
-                  </span>
-                  <span className="row-end">
-                    <NetSummary net={g.net} empty="settled up" />
-                  </span>
-                </a>
-              </li>
-            ))}
-          </ul>
+        {groups && groups.some((g) => !g.closedAt) && <GroupList groups={groups.filter((g) => !g.closedAt)} />}
+        {groups && groups.length > 0 && !groups.some((g) => !g.closedAt) && <p className="muted">All your trips are closed. Start a new group for the next one.</p>}
+        {groups && groups.some((g) => g.closedAt) && (
+          <details className="closed-groups">
+            <summary>
+              🏁 Closed trips · {groups.filter((g) => g.closedAt).length}
+            </summary>
+            <GroupList groups={groups.filter((g) => g.closedAt)} />
+          </details>
         )}
       </main>
     </>
+  );
+}
+
+function GroupList({ groups }) {
+  return (
+    <ul className="list">
+      {groups.map((g) => (
+        <li key={g.id}>
+          <a className="list-row" {...linkProps(`/g/${g.id}`)}>
+            <span className="group-emoji" aria-hidden>
+              {g.emoji}
+            </span>
+            <span className="row-main">
+              <span className="row-title">{g.name}</span>
+              <span className="row-sub">
+                {g.members} {g.members === 1 ? 'person' : 'people'}
+              </span>
+            </span>
+            <span className="row-end">
+              <NetSummary net={g.net} empty="settled up" />
+            </span>
+          </a>
+        </li>
+      ))}
+    </ul>
   );
 }

@@ -20,11 +20,18 @@ import {
 import CurrencySelect from '../components/CurrencySelect.jsx';
 import NotesTab, { PinnedStrip } from './NotesTab.jsx';
 import InsightsTab from './InsightsTab.jsx';
+import TripTab, { tripFabLabel, tripViews } from './TripTab.jsx';
+import { BudgetCard, BudgetStrip, ClosedBanner, KittyCard, QuickStrip, SyncCards, ToolsHint, TripToolsSheet } from './TripCards.jsx';
+import SummarySheet from '../components/SummarySheet.jsx';
+import { rememberGroup } from './AddShortcut.jsx';
+import { discardTemp } from '../lib/outbox';
+import { TOOLS, reminderText, whatsappShare } from '../lib/trip';
 import { GROUP_EMOJIS } from './NewGroupScreen.jsx';
 
 const TABS = [
   { value: 'expenses', label: 'Expenses' },
   { value: 'balances', label: 'Balances' },
+  { value: 'trip', label: 'Trip' }, // only when the day plan, checklist or polls are on
   { value: 'insights', label: 'Insights' },
   { value: 'notes', label: 'Notes' },
   { value: 'people', label: 'People' },
@@ -32,9 +39,18 @@ const TABS = [
 ];
 
 export default function GroupScreen({ id, tab, noteId, view, user }) {
-  const { state, error, offline, syncedAt, reload } = useGroup(id);
+  const { state, error, offline, syncedAt, queue, reload } = useGroup(id);
   const [settings, setSettings] = useState(false);
+  const [tools, setTools] = useState(false);
+  const [summary, setSummary] = useState(false);
   const [addingNote, setAddingNote] = useState(false);
+  const [addingTrip, setAddingTrip] = useState(false);
+  const adminLook = state?.meId === ADMIN_MEMBER;
+
+  // The app-icon "Add expense" shortcut opens the group used last.
+  useEffect(() => {
+    if (state && !adminLook) rememberGroup(user.id, id);
+  }, [id, user.id, !state, adminLook]);
   const contactsView = tab === 'notes' && view === 'contacts' && !noteId;
 
   // Six tabs don't fit across a phone: the bar scrolls sideways, so keep the current tab in view.
@@ -79,6 +95,9 @@ export default function GroupScreen({ id, tab, noteId, view, user }) {
 
   const { group } = state;
   const adminView = state.meId === ADMIN_MEMBER; // someone else's group, opened from the dashboard
+  const hasTrip = tripViews(state).length > 0;
+  const tabs = TABS.filter((t) => t.value !== 'trip' || hasTrip);
+  const closed = !!group.closedAt;
   const myNet = {};
   for (const [cur, net] of Object.entries(balances(state.expenses, state.payments))) {
     if (net[state.meId]) myNet[cur] = net[state.meId];
@@ -137,12 +156,29 @@ export default function GroupScreen({ id, tab, noteId, view, user }) {
         )}
 
         <div className="tabs-wrap">
-          <Segmented label="Group sections" value={tab} options={TABS} onChange={(t) => navigate(`/g/${id}?tab=${t}`, { replace: true })} />
+          <Segmented label="Group sections" value={tab} options={tabs} onChange={(t) => navigate(`/g/${id}?tab=${t}`, { replace: true })} />
         </div>
 
+        <ClosedBanner state={state} reload={reload} onShare={() => setSummary(true)} />
+        <SyncCards state={state} queue={queue} />
+        {tab === 'expenses' && !adminView && <ToolsHint state={state} onOpen={() => setTools(true)} />}
+        {tab === 'expenses' && <BudgetStrip state={state} />}
+        {tab === 'expenses' && <QuickStrip state={state} />}
         {tab === 'expenses' && <PinnedStrip state={state} />}
         {tab === 'expenses' && <ExpensesTab state={state} reload={reload} />}
+        {tab === 'balances' && <KittyCard state={state} reload={reload} onSetup={() => setTools(true)} />}
         {tab === 'balances' && <BalancesTab state={state} />}
+        {tab === 'trip' && <TripTab state={state} view={view} reload={reload} adding={addingTrip} onAddDone={() => setAddingTrip(false)} />}
+        {tab === 'insights' && (
+          <div className="insights-top">
+            <BudgetCard state={state} onEdit={() => setTools(true)} />
+            {state.expenses.length > 0 && (
+              <button className="btn share-summary" onClick={() => setSummary(true)}>
+                🖼️ Share trip summary
+              </button>
+            )}
+          </div>
+        )}
         {tab === 'insights' && <InsightsTab state={state} />}
         {tab === 'notes' && <NotesTab state={state} view={contactsView ? 'contacts' : 'notes'} noteId={noteId} reload={reload} adding={addingNote} onAddDone={() => setAddingNote(false)} />}
         {tab === 'people' && <PeopleTab state={state} reload={reload} />}
@@ -153,13 +189,29 @@ export default function GroupScreen({ id, tab, noteId, view, user }) {
         <button className="fab" onClick={() => setAddingNote(true)}>
           <span aria-hidden>+</span> {contactsView ? 'Add contact' : 'Add note'}
         </button>
-      ) : (
+      ) : tab === 'trip' ? (
+        tripFabLabel(state, view) && (
+          <button className="fab" onClick={() => setAddingTrip(true)}>
+            <span aria-hidden>+</span> {tripFabLabel(state, view)}
+          </button>
+        )
+      ) : closed ? null : (
         <a className="fab" {...linkProps(`/g/${id}/expense/new`)}>
           <span aria-hidden>+</span> Add expense
         </a>
       )}
 
-      {settings && <SettingsSheet state={state} reload={reload} onClose={() => setSettings(false)} />}
+      {settings && (
+        <SettingsSheet
+          state={state}
+          reload={reload}
+          onClose={() => setSettings(false)}
+          onTools={() => (setSettings(false), setTools(true))}
+          onSummary={() => (setSettings(false), setSummary(true))}
+        />
+      )}
+      {tools && <TripToolsSheet state={state} reload={reload} onClose={() => setTools(false)} />}
+      {summary && <SummarySheet state={state} onClose={() => setSummary(false)} />}
     </>
   );
 }
@@ -233,8 +285,9 @@ function ExpenseRow({ e, me, name, groupId }) {
   const share = e.shares.find((s) => s.m === me)?.a ?? 0;
   const effect = paid - share;
   const adminView = me === ADMIN_MEMBER;
-  const payers =
-    e.payers.length === 1
+  const payers = e.kitty
+    ? `👛 Kitty paid ${formatMoney(e.amount, e.currency)}`
+    : e.payers.length === 1
       ? `${name(e.payers[0].m)} paid ${formatMoney(e.amount, e.currency)}`
       : `${e.payers.length} people paid ${formatMoney(e.amount, e.currency)}`;
   return (
@@ -245,11 +298,24 @@ function ExpenseRow({ e, me, name, groupId }) {
       </span>
       <span className="row-main">
         <span className="row-title">{e.desc}</span>
-        <span className="row-sub">{payers}</span>
+        <span className="row-sub">
+          {e.pending && <span className="pending-tag">⏳ Waiting to sync · </span>}
+          {payers}
+        </span>
       </span>
       <span className="row-end">
         {adminView ? (
           <Money amount={e.amount} currency={e.currency} tone="plain" />
+        ) : e.kitty ? (
+          // Kitty money is everyone's: show the share, not the holder's book-keeping.
+          share ? (
+            <>
+              <span className="small muted">your share</span>
+              <Money amount={share} currency={e.currency} tone="plain" />
+            </>
+          ) : (
+            <span className="muted small">not involved</span>
+          )
         ) : effect === 0 ? (
           <span className="muted small">{paid || share ? 'settled' : 'not involved'}</span>
         ) : (
@@ -266,7 +332,21 @@ function ExpenseRow({ e, me, name, groupId }) {
 function PaymentRow({ p, name, obj, groupId, reload }) {
   const [open, setOpen] = useState(false);
   const toast = useToast();
+  const title =
+    p.kind === 'kitty_in'
+      ? p.from === p.to
+        ? `${name(p.from)} put ${p.from === p.to && name(p.from) === 'You' ? 'your' : 'their'} share in the kitty`
+        : `${name(p.from)} put money in the kitty`
+      : p.kind === 'kitty_move'
+        ? `Kitty handed from ${name(p.from) === 'You' ? 'you' : name(p.from)} to ${obj(p.to)}`
+        : `${name(p.from)} paid ${obj(p.to)}`;
   async function remove() {
+    if (p.pending) {
+      discardTemp(p.id);
+      toast('Removed before it was sent');
+      setOpen(false);
+      return;
+    }
     try {
       await api('delete_payment', { groupId, id: p.id });
       toast('Payment deleted');
@@ -281,13 +361,16 @@ function PaymentRow({ p, name, obj, groupId, reload }) {
       <button className="list-row payment-row" onClick={() => setOpen(true)}>
         <DateBox iso={p.date} />
         <span className="cat-icon" aria-hidden>
-          💸
+          {p.kind ? '👛' : '💸'}
         </span>
         <span className="row-main">
-          <span className="row-title">
-            {name(p.from)} paid {obj(p.to)}
-          </span>
-          {p.note && <span className="row-sub">{p.note}</span>}
+          <span className="row-title">{title}</span>
+          {(p.note || p.pending) && (
+            <span className="row-sub">
+              {p.pending && <span className="pending-tag">⏳ Waiting to sync{p.note ? ' · ' : ''}</span>}
+              {p.note}
+            </span>
+          )}
         </span>
         <span className="row-end">
           <Money amount={p.amount} currency={p.currency} tone="zero" />
@@ -304,8 +387,9 @@ function PaymentRow({ p, name, obj, groupId, reload }) {
           }
         >
           <p>
-            {name(p.from)} paid {obj(p.to)} <strong>{formatMoney(p.amount, p.currency)}</strong> on {formatDate(p.date, { dateStyle: 'medium' })}.
+            {title}: <strong>{formatMoney(p.amount, p.currency)}</strong> on {formatDate(p.date, { dateStyle: 'medium' })}.
           </p>
+          {p.kind && <p className="muted small">Kitty money counts as paid to whoever holds the kitty, so balances stay right.</p>}
           {p.note && <p className="muted">{p.note}</p>}
           <p className="muted small">Recorded by {name(p.createdBy)}.</p>
         </Sheet>
@@ -318,6 +402,21 @@ function PaymentRow({ p, name, obj, groupId, reload }) {
 
 function BalancesTab({ state }) {
   const { name, obj, byId } = people(state);
+  const remind = (t, cur) => {
+    const debtor = byId.get(t.from);
+    const creditor = byId.get(t.to);
+    return whatsappShare(
+      reminderText({
+        groupName: state.group.name,
+        debtor: debtor?.name ?? 'there',
+        creditor: creditor?.isMe ? 'me' : (creditor?.name ?? 'the group'),
+        amount: t.amount,
+        currency: cur,
+        upi: cur === 'INR' ? creditor?.upi : '',
+        link: fullUrl(`/g/${state.group.id}?tab=balances`),
+      }),
+    );
+  };
   const { group } = state;
   const byCur = balances(state.expenses, state.payments);
   const used = Object.keys(byCur).filter((c) => Object.values(byCur[c]).some(Boolean));
@@ -370,6 +469,7 @@ function BalancesTab({ state }) {
             </p>
           )}
           <h3 className="sub-head">Suggested payments</h3>
+          {plan.some((t) => !byId.get(t.from)?.isMe) && <p className="muted small remind-tip">🔔 sends a friendly reminder on WhatsApp.</p>}
           {plan.length ? (
             <ul className="list">
               {plan.map((t) => (
@@ -381,6 +481,18 @@ function BalancesTab({ state }) {
                     </span>
                     <Money amount={t.amount} currency={cur} tone="plain" />
                   </span>
+                  {!byId.get(t.from)?.isMe && (
+                    <a
+                      className="btn small icon-only"
+                      href={remind(t, cur)}
+                      target="_blank"
+                      rel="noreferrer"
+                      aria-label={`Remind ${byId.get(t.from)?.name} on WhatsApp`}
+                      title="Remind on WhatsApp"
+                    >
+                      🔔
+                    </a>
+                  )}
                   <a
                     className="btn small primary"
                     {...linkProps(`/g/${group.id}/pay?from=${t.from}&to=${t.to}&amount=${t.amount}&currency=${cur}`)}
@@ -610,7 +722,37 @@ export function describeActivity(a, name, obj) {
     case 'expense_delete':
       return `${who} deleted “${a.desc}” (${money})`;
     case 'payment_add':
+      if (a.kind === 'kitty_in') return a.by === a.from ? `${who} put ${money} in the kitty` : `${who} recorded: ${name(a.from)} put ${money} in the kitty`;
       return `${who} recorded: ${name(a.from)} paid ${obj(a.to)} ${money}`;
+    case 'kitty_holder':
+      return a.from === null || a.from === undefined
+        ? `${who} started a kitty held by ${obj(a.holder)}`
+        : `${who} handed the kitty to ${obj(a.holder)}${a.amount ? ` (${money} in it)` : ''}`;
+    case 'trip_tools': {
+      const label = (ids) => ids.map((t) => TOOLS.find((x) => x.id === t)?.label.toLowerCase() ?? t).join(', ');
+      if (a.on?.length && !a.off?.length) return `${who} turned on ${label(a.on)}`;
+      if (a.off?.length && !a.on?.length) return `${who} turned off ${label(a.off)}`;
+      if (a.on?.length) return `${who} turned on ${label(a.on)} and turned off ${label(a.off)}`;
+      return `${who} updated the trip dates or budget`;
+    }
+    case 'trip_close':
+      return `${who} closed the trip`;
+    case 'trip_reopen':
+      return `${who} reopened the trip`;
+    case 'plan_add':
+      return `${who} added “${a.title}” to the plan`;
+    case 'plan_edit':
+      return `${who} changed “${a.title}” in the plan`;
+    case 'plan_delete':
+      return `${who} removed “${a.title}” from the plan`;
+    case 'poll_add':
+      return `${who} started a poll: “${a.question}”`;
+    case 'poll_close':
+      return `${who} closed the poll “${a.question}”`;
+    case 'poll_reopen':
+      return `${who} reopened the poll “${a.question}”`;
+    case 'poll_delete':
+      return `${who} deleted the poll “${a.question}”`;
     case 'note_add':
       return `${who} added a note`;
     case 'note_edit':
@@ -628,6 +770,7 @@ export function describeActivity(a, name, obj) {
     case 'contact_delete':
       return `${who} removed ${a.name} from contacts`;
     case 'payment_delete':
+      if (a.kind === 'kitty_in') return `${who} deleted ${name(a.from) === 'You' ? 'your' : `${name(a.from)}'s`} ${money} kitty top-up`;
       return `${who} deleted a payment: ${name(a.from)} → ${obj(a.to)} ${money}`;
     default:
       return `${who} made a change`;
@@ -654,7 +797,7 @@ function ActivityTab({ state }) {
 
 // ---------- settings ----------
 
-function SettingsSheet({ state, reload, onClose }) {
+function SettingsSheet({ state, reload, onClose, onTools, onSummary }) {
   const toast = useToast();
   const { group } = state;
   const [name, setName] = useState(group.name);
@@ -688,6 +831,22 @@ function SettingsSheet({ state, reload, onClose }) {
       await api('reset_invite', { id: group.id });
       toast('New invite link created');
       reload();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function closeTrip() {
+    const unsettled = Object.values(balances(state.expenses, state.payments)).some((net) => Object.values(net).some(Boolean));
+    const msg = unsettled
+      ? 'Some balances are not settled yet. Close the trip anyway? It moves to "Closed trips" and can be reopened any time.'
+      : 'Close this trip? It moves to "Closed trips" and can be reopened any time.';
+    if (!window.confirm(msg)) return;
+    try {
+      await api('close_group', { id: group.id, closed: true });
+      toast('Trip closed');
+      reload();
+      onSummary();
     } catch (err) {
       setError(err.message);
     }
@@ -756,6 +915,19 @@ function SettingsSheet({ state, reload, onClose }) {
 
       <hr />
       <div className="stack">
+        <button className="btn" onClick={onTools}>
+          🧳 Trip tools{group.features?.length ? ` · ${group.features.length} on` : ''}
+        </button>
+        {state.expenses.length > 0 && (
+          <button className="btn" onClick={onSummary}>
+            🖼️ Share trip summary
+          </button>
+        )}
+        {!group.closedAt && (
+          <button className="btn" onClick={closeTrip}>
+            🏁 Close trip
+          </button>
+        )}
         <button className="btn" onClick={exportCsv}>
           Export to CSV
         </button>

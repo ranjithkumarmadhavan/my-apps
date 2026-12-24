@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { api } from '../lib/api';
+import { send } from '../lib/outbox';
+import { hasTool, lastExpense, quickPicks } from '../lib/trip';
 import { navigate } from '../lib/router';
 import { allocate, formatMoney, toMajorString, toMinor } from '../lib/money';
 import { people, useGroup } from '../lib/useGroup';
@@ -27,7 +28,18 @@ const parseShares = (t) => {
   return /^\d{1,4}$/.test(s) ? Number(s) : null;
 };
 
-export default function ExpenseScreen({ groupId, expenseId }) {
+// The split of an expense as form inputs (for editing it, or copying it into a new one).
+const inputsFrom = (e) => {
+  if (!e || e.splitType === 'equal') return {};
+  return Object.fromEntries(
+    e.shares.map((s) => [
+      s.m,
+      e.splitType === 'exact' ? toMajorString(s.w, e.currency) : e.splitType === 'percent' ? String(s.w / 100) : String(s.w),
+    ]),
+  );
+};
+
+export default function ExpenseScreen({ groupId, expenseId, query }) {
   const { state, error: loadError } = useGroup(groupId);
   const back = `/g/${groupId}`;
 
@@ -51,43 +63,50 @@ export default function ExpenseScreen({ groupId, expenseId }) {
     );
   }
   // Keyed so the form re-initialises if the expense changes under us after a save elsewhere.
-  return <ExpenseForm key={existing ? `${existing.id}` : 'new'} state={state} existing={existing} back={back} />;
+  const template = !existing && query?.get('from') ? state.expenses.find((e) => e.id === Number(query.get('from'))) : null;
+  return (
+    <ExpenseForm
+      key={existing ? `${existing.id}` : 'new'}
+      state={state}
+      existing={existing}
+      template={template}
+      startKitty={query?.get('kitty') === '1'}
+      back={back}
+    />
+  );
 }
 
-function ExpenseForm({ state, existing, back }) {
+function ExpenseForm({ state, existing, template, startKitty, back }) {
   const toast = useToast();
   const { group, meId } = state;
   const involved = new Set(existing ? [...existing.payers.map((p) => p.m), ...existing.shares.map((s) => s.m)] : []);
   const members = state.members.filter((m) => !m.removed || involved.has(m.id));
+  const activeIds = new Set(members.filter((m) => !m.removed).map((m) => m.id));
+  const src = existing ?? template; // a new expense can start as a copy of an earlier one (quick add)
 
-  const [desc, setDesc] = useState(existing?.desc ?? '');
-  const [currency, setCurrency] = useState(existing?.currency ?? group.currency);
-  const [amountText, setAmountText] = useState(existing ? toMajorString(existing.amount, existing.currency) : '');
+  // The kitty pays when it's on and has a holder; an old kitty expense stays with whoever paid it then.
+  const kittyOn = hasTool(state, 'kitty') && group.kittyHolder !== null;
+  const kittyPayer = existing?.kitty ? existing.payers[0].m : group.kittyHolder;
+
+  const [desc, setDesc] = useState(src?.desc ?? '');
+  const [currency, setCurrency] = useState(src?.currency ?? group.currency);
+  const [amountText, setAmountText] = useState(src ? toMajorString(src.amount, src.currency) : '');
   const [date, setDate] = useState(existing?.date ?? todayISO());
-  const [category, setCategory] = useState(existing?.category ?? '');
-  const [catAuto, setCatAuto] = useState(!existing?.category); // suggest from the description until picked by hand
-  const [multiPay, setMultiPay] = useState(existing ? existing.payers.length > 1 : false);
+  const [category, setCategory] = useState(src?.category ?? '');
+  const [catAuto, setCatAuto] = useState(!src?.category); // suggest from the description until picked by hand
+  const [payMode, setPayMode] = useState(
+    existing?.kitty || ((startKitty || template?.kitty) && kittyOn) ? 'kitty' : existing && existing.payers.length > 1 ? 'multi' : 'single',
+  );
+  const multiPay = payMode === 'multi';
   const [payer, setPayer] = useState(existing?.payers[0]?.m ?? (meId || members[0]?.id));
   const [paid, setPaid] = useState(() =>
     Object.fromEntries((existing?.payers ?? []).map((p) => [p.m, toMajorString(p.a, existing.currency)])),
   );
-  const [splitType, setSplitType] = useState(existing?.splitType ?? 'equal');
+  const [splitType, setSplitType] = useState(src?.splitType ?? 'equal');
   const [selected, setSelected] = useState(
-    () => new Set(existing ? existing.shares.filter((s) => s.w > 0).map((s) => s.m) : members.filter((m) => !m.removed).map((m) => m.id)),
+    () => new Set(src ? src.shares.filter((s) => s.w > 0 && (existing || activeIds.has(s.m))).map((s) => s.m) : [...activeIds]),
   );
-  const [inputs, setInputs] = useState(() => {
-    if (!existing || existing.splitType === 'equal') return {};
-    return Object.fromEntries(
-      existing.shares.map((s) => [
-        s.m,
-        existing.splitType === 'exact'
-          ? toMajorString(s.w, existing.currency)
-          : existing.splitType === 'percent'
-            ? String(s.w / 100)
-            : String(s.w),
-      ]),
-    );
-  });
+  const [inputs, setInputs] = useState(() => inputsFrom(src));
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [conflict, setConflict] = useState(false);
@@ -100,11 +119,12 @@ function ExpenseForm({ state, existing, back }) {
   const total = toMinor(amountText, currency);
 
   const payers = useMemo(() => {
+    if (payMode === 'kitty') return total ? [{ m: kittyPayer, a: total }] : [];
     if (!multiPay) return total ? [{ m: payer, a: total }] : [];
     return members
       .map((m) => ({ m: m.id, a: paid[m.id] ? toMinor(paid[m.id], currency) : 0 }))
       .filter((p) => p.a !== 0);
-  }, [multiPay, payer, paid, total, members, currency]);
+  }, [payMode, kittyPayer, multiPay, payer, paid, total, members, currency]);
   const paidSum = payers.reduce((s, p) => s + (p.a ?? NaN), 0);
 
   // Split rows + a preview of each person's share (or the reason it can't be computed yet).
@@ -136,6 +156,29 @@ function ExpenseForm({ state, existing, back }) {
     }
   }, [splitType, members, selected, inputs, currency, total, existing, group.seq]);
 
+  // Copy how an earlier expense was split (people who have left the group are skipped).
+  function copySplit(e) {
+    setSplitType(e.splitType);
+    setSelected(new Set(e.shares.filter((s) => s.w > 0 && activeIds.has(s.m)).map((s) => s.m)));
+    setInputs(Object.fromEntries(Object.entries(inputsFrom(e)).filter(([m]) => activeIds.has(Number(m)))));
+  }
+  function fillFrom(e) {
+    setDesc(e.desc);
+    setCurrency(e.currency);
+    setAmountText(toMajorString(e.amount, e.currency));
+    setCategory(e.category);
+    setCatAuto(!e.category);
+    if (e.kitty && kittyOn) setPayMode('kitty');
+    copySplit(e);
+  }
+  const picks = !existing && hasTool(state, 'quick') ? quickPicks(state, todayISO()) : [];
+  // Offer the last expense's split only when it isn't just "everyone equally" (the default anyway).
+  const lastAny = !existing ? lastExpense(state) : null;
+  const lastIsDefault =
+    lastAny?.splitType === 'equal' && lastAny.shares.filter((s) => s.w > 0 && activeIds.has(s.m)).length === activeIds.size;
+  const last = lastAny && !lastIsDefault ? lastAny : null;
+  const kittyWrongCurrency = payMode === 'kitty' && currency !== group.currency;
+
   const toggle = (id) => {
     const s = new Set(selected);
     s.has(id) ? s.delete(id) : s.add(id);
@@ -147,9 +190,10 @@ function ExpenseForm({ state, existing, back }) {
     setError('');
     if (!total) return setError('Please enter a valid amount');
     if (multiPay && paidSum !== total) return setError('What each person paid must add up to the total');
+    if (kittyWrongCurrency) return setError(`The kitty is kept in ${group.currency}. Switch the currency or pick who paid.`);
     setBusy(true);
     try {
-      await api('save_expense', {
+      const res = await send('save_expense', {
         groupId: group.id,
         id: existing?.id,
         version: existing?.version,
@@ -159,10 +203,11 @@ function ExpenseForm({ state, existing, back }) {
         date,
         category,
         splitType,
+        kitty: payMode === 'kitty',
         payers,
         split,
       });
-      toast(existing ? 'Expense updated' : 'Expense added');
+      toast(res.queued ? "Saved on this phone. It'll sync when you're back online." : existing ? 'Expense updated' : 'Expense added');
       navigate(back, { replace: true });
     } catch (err) {
       setError(err.message);
@@ -175,8 +220,8 @@ function ExpenseForm({ state, existing, back }) {
     if (!window.confirm(`Delete “${existing.desc}”?`)) return;
     setBusy(true);
     try {
-      await api('delete_expense', { groupId: group.id, id: existing.id, version: existing.version });
-      toast('Expense deleted');
+      const res = await send('delete_expense', { groupId: group.id, id: existing.id, version: existing.version });
+      toast(res.queued ? "Deleted on this phone. It'll sync when you're back online." : 'Expense deleted');
       navigate(back, { replace: true });
     } catch (err) {
       setError(err.message);
@@ -196,6 +241,23 @@ function ExpenseForm({ state, existing, back }) {
             <button className="link-btn" onClick={() => window.location.reload()}>
               Reload to see the latest
             </button>
+          </div>
+        )}
+        {existing?.pending && (
+          <p className="note">
+            <span aria-hidden>⏳</span> Waiting to sync. Changes you make here are kept on this phone until you're back online.
+          </p>
+        )}
+        {picks.length > 0 && (
+          <div className="quick-picks" aria-label="Quick add">
+            <span className="muted small">⚡ Quick add</span>
+            <div className="chip-row">
+              {picks.map((e) => (
+                <button type="button" key={e.id} className="chip" onClick={() => fillFrom(e)}>
+                  {e.desc} · {formatMoney(e.amount, e.currency)}
+                </button>
+              ))}
+            </div>
           </div>
         )}
         <form className="stack" onSubmit={save}>
@@ -245,18 +307,25 @@ function ExpenseForm({ state, existing, back }) {
           <fieldset className="field box">
             <legend>Paid by</legend>
             <Segmented
-              label="Number of payers"
-              value={multiPay ? 'multi' : 'single'}
+              label="Who paid"
+              value={payMode}
               onChange={(v) => {
                 if (v === 'multi' && !Object.values(paid).some(Boolean) && amountText) setPaid({ [payer]: amountText });
-                setMultiPay(v === 'multi');
+                setPayMode(v);
               }}
               options={[
                 { value: 'single', label: 'One person' },
-                { value: 'multi', label: 'Several people' },
+                { value: 'multi', label: 'Several' },
+                ...(kittyOn || existing?.kitty ? [{ value: 'kitty', label: '👛 Kitty' }] : []),
               ]}
             />
-            {!multiPay ? (
+            {payMode === 'kitty' ? (
+              <p className={`hint ${kittyWrongCurrency ? 'neg' : 'muted'}`}>
+                {kittyWrongCurrency
+                  ? `The kitty is kept in ${group.currency}. Switch the currency above to pay from it.`
+                  : `Paid from the kitty${kittyPayer === meId ? ' you hold' : ` held by ${members.find((m) => m.id === kittyPayer)?.name ?? 'someone'}`}.`}
+              </p>
+            ) : !multiPay ? (
               <select aria-label="Who paid" value={payer} onChange={(e) => setPayer(Number(e.target.value))}>
                 {members.map((m) => (
                   <option key={m.id} value={m.id}>
@@ -301,6 +370,11 @@ function ExpenseForm({ state, existing, back }) {
           <fieldset className="field box">
             <legend>Split</legend>
             <Segmented label="Split type" value={splitType} options={SPLIT_OPTIONS} onChange={setSplitType} />
+            {last && (
+              <button type="button" className="link-btn same-split" onClick={() => copySplit(last)}>
+                ↺ Split like last time <span className="muted">({last.desc})</span>
+              </button>
+            )}
             <ul className="person-list">
               {members.map((m) => (
                 <li key={m.id} className="person-row">
@@ -348,7 +422,7 @@ function ExpenseForm({ state, existing, back }) {
 
           <ErrorText error={error} />
           <div className="form-actions">
-            <button className="btn primary" disabled={busy || conflict}>
+            <button className="btn primary" disabled={busy || conflict || kittyWrongCurrency}>
               {busy ? 'Saving…' : existing ? 'Save changes' : 'Add expense'}
             </button>
             {existing && (

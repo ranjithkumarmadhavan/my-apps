@@ -19,6 +19,10 @@ const CONTACTS_PER_GROUP = 100;
 const CONTACT_KINDS = ['driver', 'hotel', 'guide', 'food', 'emergency', 'other'];
 const IDEA_APPS = ['spliteasy', 'site', 'new', 'other'];
 const IDEA_STATUSES = ['new', 'planned', 'done'];
+const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick']; // optional trip tools, per group
+const CHECKLIST_MAX = 300;
+const PLAN_MAX = 300;
+const POLLS_MAX = 100;
 const ADMIN_EMAILS = ['demo@spliteasy.test']; // the PHP has the real one
 const ADMIN_MEMBER = 0; // member id used for changes by the system admin, who is never a member
 const ADMIN_LIST_LIMIT = 200;
@@ -86,6 +90,9 @@ const db = {
   payments: [], // { id, groupId, from, to, currency, amount, date, note, createdBy, createdAt, deleted }
   notes: [], // { id, groupId, body, pinned, version, by, createdAt, updatedAt, tags: [{ m, by, at, seen }] }
   contacts: [], // { id, groupId, name, kind, phone, phone2, info, version, by, createdAt, updatedAt }
+  checklist: [], // { id, groupId, text, kind: pack|todo, assignee, done, doneBy, by, createdAt, updatedAt }
+  plan: [], // { id, groupId, day, time, title, place, contactId, details, version, by, createdAt, updatedAt }
+  polls: [], // { id, groupId, question, options, multi, closed, by, createdAt, votes: [{ m, c }] }
   ideas: [], // admin's idea board { id, body, app, priority, status, createdAt, updatedAt }
   activity: [], // { id, groupId, by, at, ...data }
   ids: {},
@@ -311,7 +318,7 @@ function spliteasyDeleteUser(user) {
       .sort((a, b) => a.id - b.id)[0];
     if (heir) g.ownerId = heir.userId;
     else {
-      for (const k of ['members', 'expenses', 'payments', 'notes', 'contacts', 'activity']) db[k] = db[k].filter((x) => x.groupId !== g.id);
+      for (const k of ['members', 'expenses', 'payments', 'notes', 'contacts', 'checklist', 'plan', 'polls', 'activity']) db[k] = db[k].filter((x) => x.groupId !== g.id);
       db.groups = db.groups.filter((x) => x !== g);
     }
   }
@@ -386,13 +393,19 @@ function groupState(group, meId, uid) {
       isOwner: group.ownerId === uid,
       version: group.version,
       seq: group.seq,
+      features: [...group.features],
+      tripStart: group.tripStart,
+      tripEnd: group.tripEnd,
+      budget: structuredClone(group.budget),
+      kittyHolder: group.kittyHolder,
+      closedAt: group.closedAt,
     },
     meId,
     members: db.members.filter((m) => m.groupId === gid).map((m) => memberView(m, meId)),
     expenses: db.expenses
       .filter((e) => e.groupId === gid && !e.deleted)
       .sort(byDateDesc)
-      .map(({ groupId, deleted, ...e }) => ({
+      .map(({ groupId, deleted, clientId, ...e }) => ({
         ...e,
         payers: [...e.payers].sort((a, b) => a.m - b.m),
         shares: [...e.shares].sort((a, b) => a.m - b.m),
@@ -400,7 +413,7 @@ function groupState(group, meId, uid) {
     payments: db.payments
       .filter((p) => p.groupId === gid && !p.deleted)
       .sort(byDateDesc)
-      .map(({ groupId, deleted, ...p }) => p),
+      .map(({ groupId, deleted, clientId, ...p }) => p),
     notes: db.notes
       .filter((n) => n.groupId === gid)
       .sort((a, b) => b.pinned - a.pinned || b.id - a.id)
@@ -409,6 +422,22 @@ function groupState(group, meId, uid) {
       .filter((c) => c.groupId === gid)
       .sort((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }) || a.id - b.id)
       .map(({ groupId, ...c }) => c),
+    checklist: db.checklist
+      .filter((c) => c.groupId === gid)
+      .sort((a, b) => a.id - b.id)
+      .map(({ id, text, kind, assignee, done, doneBy, by }) => ({ id, text, kind, assignee, done, doneBy, by })),
+    plan: db.plan
+      .filter((p) => p.groupId === gid)
+      .sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : a.time < b.time ? -1 : a.time > b.time ? 1 : a.id - b.id))
+      .map(({ id, day, time, title, place, contactId, details, version, by }) => ({ id, day, time, title, place, contactId, details, version, by })),
+    polls: db.polls
+      .filter((p) => p.groupId === gid)
+      .sort((a, b) => b.id - a.id)
+      .map(({ groupId, votes, ...p }) => ({
+        ...p,
+        options: [...p.options],
+        votes: p.options.map((_, c) => votes.filter((v) => v.c === c).map((v) => v.m).sort((x, y) => x - y)),
+      })),
     activity: db.activity
       .filter((a) => a.groupId === gid)
       .sort((a, b) => b.id - a.id)
@@ -472,6 +501,38 @@ function saveMentions(note, ids, me) {
   }
 }
 
+const groupFeatures = (g) => FEATURES.filter((f) => g.features.includes(f));
+const clientId = (v) => {
+  const s = String(v ?? '').toLowerCase();
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(s) ? s : null;
+};
+/** Money still in the kitty: what was put in minus what was spent from it (group currency). */
+function kittyLeft(group) {
+  const live = (x) => x.groupId === group.id && !x.deleted && x.currency === group.currency;
+  const put = db.payments.filter((p) => live(p) && p.kind === 'kitty_in').reduce((s, p) => s + p.amount, 0);
+  return put - db.expenses.filter((e) => live(e) && e.kitty).reduce((s, e) => s + e.amount, 0);
+}
+const optionalDate = (v) => (String(v ?? '').trim() === '' ? null : validDate(String(v).trim()));
+function validTime(v) {
+  const s = String(v ?? '').trim();
+  if (s !== '' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(s)) fail('Please check the time');
+  return s;
+}
+function longText(v, max, what) {
+  const s = String(v ?? '').replace(/\r\n?/g, '\n').trim();
+  if (s.length > max) fail(`${what} can be at most ${max} characters`);
+  return s;
+}
+/** Polls are closed or deleted by whoever made them, the group's creator or the system admin. */
+function checkManager(row, group, me, uid, what) {
+  if (row.by !== me && group.ownerId !== uid && me !== ADMIN_MEMBER) fail(`Only the person who made this ${what} or the group creator can do that`, 403);
+}
+function findRow(table, group, id, gone) {
+  const row = db[table].find((x) => x.id === Number(id) && x.groupId === group.id);
+  if (!row) fail(gone, 409);
+  return row;
+}
+
 function spliteasy(body, ctx) {
   const user = requireUser(ctx);
   const uid = user.id;
@@ -490,6 +551,7 @@ function spliteasy(body, ctx) {
             currency: g.currency,
             members: memberIds(g.id, true).length,
             updatedAt: g.updatedAt,
+            closedAt: g.closedAt,
             net: memberNet(g.id, m.id),
           };
         })
@@ -513,6 +575,12 @@ function spliteasy(body, ctx) {
         ownerId: uid,
         version: 1,
         seq: 0,
+        features: [],
+        tripStart: null,
+        tripEnd: null,
+        budget: {},
+        kittyHolder: null,
+        closedAt: 0,
         updatedAt: now(),
       };
       db.groups.push(g);
@@ -557,7 +625,7 @@ function spliteasy(body, ctx) {
     case 'delete_group': {
       const [group] = membership(Number(body.id), uid);
       if (group.ownerId !== uid) fail('Only the person who created the group can delete it', 403);
-      for (const k of ['members', 'expenses', 'payments', 'notes', 'contacts', 'activity']) db[k] = db[k].filter((x) => x.groupId !== group.id);
+      for (const k of ['members', 'expenses', 'payments', 'notes', 'contacts', 'checklist', 'plan', 'polls', 'activity']) db[k] = db[k].filter((x) => x.groupId !== group.id);
       db.groups = db.groups.filter((g) => g !== group);
       return { ok: true };
     }
@@ -621,8 +689,15 @@ function spliteasy(body, ctx) {
       const type = String(body.splitType ?? '');
       if (!desc) fail('Please add a description');
       if (!currency) fail('Unknown currency');
+      const kitty = !!body.kitty;
 
       const id = Number(body.id ?? 0);
+      const cid = id ? null : clientId(body.clientId);
+      if (cid) {
+        // Sent again after a dropped connection: it's already saved.
+        const saved = db.expenses.find((e) => e.groupId === gid && e.clientId === cid);
+        if (saved) return { expenseId: saved.id };
+      }
       let existing = null;
       if (id) {
         existing = db.expenses.find((e) => e.id === id && e.groupId === gid && !e.deleted);
@@ -636,6 +711,13 @@ function spliteasy(body, ctx) {
       if (!payers.length) fail('Please choose who paid');
       for (const p of payers) if (!Number.isInteger(p.a) || p.a <= 0) fail('Each payer needs an amount');
       if (payers.reduce((s, p) => s + p.a, 0) !== amount) fail('What each person paid must add up to the total');
+      if (kitty) {
+        if (group.kittyHolder === null) fail('Choose who holds the kitty first');
+        // An older kitty expense stays with whoever held the kitty back then.
+        const holders = [group.kittyHolder, ...(existing?.kitty ? existing.payers.map((p) => p.m) : [])];
+        if (payers.length !== 1 || !holders.includes(payers[0].m)) fail('A kitty expense is paid by the kitty holder');
+        if (currency !== group.currency) fail(`The kitty is kept in ${group.currency}`);
+      }
       const split = checkPeople(body.split, 'w', allowed, 'this is split with');
       const seq = existing ? existing.seq : group.seq;
       let shares;
@@ -646,14 +728,14 @@ function spliteasy(body, ctx) {
       }
 
       const t = now();
-      const fields = { desc, currency, amount, date, category, splitType: type, payers, shares, updatedBy: me, updatedAt: t };
+      const fields = { desc, currency, amount, date, category, splitType: type, kitty, payers, shares, updatedBy: me, updatedAt: t };
       let eid;
       if (existing) {
         Object.assign(existing, fields, { version: existing.version + 1 });
         eid = existing.id;
       } else {
         eid = nextId('expenses');
-        db.expenses.push({ id: eid, groupId: gid, seq, version: 1, createdBy: me, createdAt: t, deleted: false, ...fields });
+        db.expenses.push({ id: eid, groupId: gid, seq, version: 1, clientId: cid, createdBy: me, createdAt: t, deleted: false, ...fields });
         group.seq += 1;
       }
       logActivity(gid, me, { type: existing ? 'expense_edit' : 'expense_add', desc, currency, amount });
@@ -674,19 +756,31 @@ function spliteasy(body, ctx) {
 
     case 'save_payment': {
       const [group, me] = membership(Number(body.groupId), uid);
+      const cid = clientId(body.clientId);
+      if (cid) {
+        const saved = db.payments.find((p) => p.groupId === group.id && p.clientId === cid);
+        if (saved) return { paymentId: saved.id };
+      }
+      const kind = String(body.kind ?? '');
+      if (!['', 'kitty_in'].includes(kind)) fail('Unknown kind of payment');
       const active = memberIds(group.id, true);
       const { from, to } = body;
-      if (!Number.isInteger(from) || !Number.isInteger(to) || !active.includes(from) || !active.includes(to) || from === to) {
+      // Money into the kitty goes to its holder, who may also be putting in their own share.
+      if (!Number.isInteger(from) || !Number.isInteger(to) || !active.includes(from) || !active.includes(to) || (from === to && kind === '')) {
         fail('Please choose who paid whom');
       }
       const currency = cleanCurrency(body.currency);
       if (!currency) fail('Unknown currency');
+      if (kind === 'kitty_in') {
+        if (group.kittyHolder === null || to !== group.kittyHolder) fail('Money for the kitty goes to the kitty holder');
+        if (currency !== group.currency) fail(`The kitty is kept in ${group.currency}`);
+      }
       const amount = validAmount(body.amount);
       const date = validDate(body.date);
       const note = cleanText(body.note, 80);
-      const p = { id: nextId('payments'), groupId: group.id, from, to, currency, amount, date, note, createdBy: me, createdAt: now(), deleted: false };
+      const p = { id: nextId('payments'), groupId: group.id, from, to, currency, amount, date, note, kind, clientId: cid, createdBy: me, createdAt: now(), deleted: false };
       db.payments.push(p);
-      logActivity(group.id, me, { type: 'payment_add', from, to, currency, amount });
+      logActivity(group.id, me, { type: 'payment_add', kind, from, to, currency, amount });
       bump(group);
       return { paymentId: p.id };
     }
@@ -696,7 +790,7 @@ function spliteasy(body, ctx) {
       const p = db.payments.find((x) => x.id === Number(body.id) && x.groupId === group.id && !x.deleted);
       if (!p) fail('This payment was already deleted', 409);
       p.deleted = true;
-      logActivity(group.id, me, { type: 'payment_delete', from: p.from, to: p.to, currency: p.currency, amount: p.amount });
+      logActivity(group.id, me, { type: 'payment_delete', kind: p.kind, from: p.from, to: p.to, currency: p.currency, amount: p.amount });
       bump(group);
       return { ok: true };
     }
@@ -774,6 +868,179 @@ function spliteasy(body, ctx) {
       checkNoteChange(c, group, me, uid, body.version, 'contact');
       db.contacts = db.contacts.filter((x) => x !== c);
       logActivity(group.id, me, { type: 'contact_delete', name: c.name });
+      bump(group);
+      return { ok: true };
+    }
+
+    // ---------- trip tools ----------
+
+    case 'trip_settings': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const gid = group.id;
+      const before = groupFeatures(group);
+      const features = 'features' in body ? FEATURES.filter((f) => (Array.isArray(body.features) ? body.features : []).includes(f)) : before;
+      const start = 'tripStart' in body ? optionalDate(body.tripStart) : group.tripStart;
+      const end = 'tripEnd' in body ? optionalDate(body.tripEnd) : group.tripEnd;
+      if (start && end && end < start) fail("The trip can't end before it starts");
+      if (start && end && (Date.parse(end) - Date.parse(start)) / 86400000 > 366) fail('A trip can be at most a year long');
+      let budget = group.budget;
+      if ('budget' in body) {
+        const b = body.budget ?? {};
+        const total = b.total ?? 0;
+        if (!Number.isInteger(total) || total < 0 || total > MAX_AMOUNT) fail('Please check the budget');
+        const cats = {};
+        for (const [c, v] of Object.entries(b.cats ?? {})) {
+          if (!CATEGORIES.includes(c)) continue;
+          if (!Number.isInteger(v) || v < 0 || v > MAX_AMOUNT) fail('Please check the category budgets');
+          if (v > 0) cats[c] = v;
+        }
+        budget = { total, cats };
+      }
+      const holder = group.kittyHolder;
+      let newHolder = holder;
+      if ('kittyHolder' in body && body.kittyHolder !== holder) {
+        const h = body.kittyHolder;
+        if (!Number.isInteger(h) || !memberIds(gid, true).includes(h)) fail('Please choose who holds the kitty');
+        newHolder = h;
+        const left = holder === null ? 0 : kittyLeft(group);
+        if (left > 0) {
+          // The old holder hands the cash over: recorded as a payment so everyone's balance stays right.
+          db.payments.push({ id: nextId('payments'), groupId: gid, from: holder, to: newHolder, currency: group.currency, amount: left, date: new Date().toISOString().slice(0, 10), note: 'Kitty handed over', kind: 'kitty_move', clientId: null, createdBy: me, createdAt: now(), deleted: false });
+        }
+        logActivity(gid, me, { type: 'kitty_holder', holder: newHolder, from: holder, currency: group.currency, amount: left });
+      }
+      const on = features.filter((f) => !before.includes(f));
+      const off = before.filter((f) => !features.includes(f));
+      const changed = on.length || off.length || start !== group.tripStart || end !== group.tripEnd || JSON.stringify(budget) !== JSON.stringify(group.budget);
+      Object.assign(group, { features, tripStart: start, tripEnd: end, budget, kittyHolder: newHolder });
+      if (changed) {
+        logActivity(gid, me, { type: 'trip_tools', on, off });
+      }
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'close_group': {
+      const [group, me] = membership(Number(body.id), uid);
+      group.closedAt = body.closed ? now() : 0;
+      logActivity(group.id, me, { type: body.closed ? 'trip_close' : 'trip_reopen' });
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'save_item': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const text = cleanText(body.text, 120);
+      if (!text) fail('Please write the item');
+      const kind = body.kind === 'todo' ? 'todo' : 'pack';
+      const assignee = body.assignee ?? null;
+      if (assignee !== null && (!Number.isInteger(assignee) || !memberIds(group.id, true).includes(assignee))) fail("Please choose who it's for");
+      const id = Number(body.id ?? 0);
+      if (id) {
+        Object.assign(findRow('checklist', group, id, 'This item was deleted by someone else'), { text, kind, assignee, updatedAt: now() });
+      } else {
+        if (db.checklist.filter((c) => c.groupId === group.id).length >= CHECKLIST_MAX) fail('The checklist is full. Delete some done items first.');
+        db.checklist.push({ id: nextId('checklist'), groupId: group.id, text, kind, assignee, done: false, doneBy: null, by: me, createdAt: now(), updatedAt: now() });
+      }
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'toggle_item': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const item = findRow('checklist', group, body.id, 'This item was deleted by someone else');
+      Object.assign(item, { done: !!body.done, doneBy: body.done ? me : null, updatedAt: now() });
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'delete_item': {
+      const [group] = membership(Number(body.groupId), uid);
+      const item = findRow('checklist', group, body.id, 'This item was already deleted');
+      db.checklist = db.checklist.filter((x) => x !== item);
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'save_plan': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const day = validDate(body.day);
+      const time = validTime(body.time);
+      const title = cleanText(body.title, 100);
+      if (!title) fail("Please say what's planned");
+      const place = cleanText(body.place, 200);
+      const details = longText(body.details, 500, 'Details');
+      let contactId = body.contactId ?? null;
+      if (contactId !== null) contactId = db.contacts.some((c) => c.id === contactId && c.groupId === group.id) ? contactId : null;
+      const id = Number(body.id ?? 0);
+      if (id) {
+        const row = findRow('plan', group, id, 'This plan was deleted by someone else');
+        if (row.version !== Number(body.version ?? 0)) fail('Someone else just changed this plan. Close it to see their version.', 409);
+        Object.assign(row, { day, time, title, place, contactId, details, version: row.version + 1, updatedAt: now() });
+      } else {
+        if (db.plan.filter((p) => p.groupId === group.id).length >= PLAN_MAX) fail('The plan is full. Delete some old items first.');
+        db.plan.push({ id: nextId('plan'), groupId: group.id, day, time, title, place, contactId, details, version: 1, by: me, createdAt: now(), updatedAt: now() });
+      }
+      logActivity(group.id, me, { type: id ? 'plan_edit' : 'plan_add', title, day });
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'delete_plan': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const row = findRow('plan', group, body.id, 'This plan was already deleted');
+      if (row.version !== Number(body.version ?? 0)) fail('Someone else just changed this plan. Close it to see their version.', 409);
+      db.plan = db.plan.filter((x) => x !== row);
+      logActivity(group.id, me, { type: 'plan_delete', title: row.title, day: row.day });
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'create_poll': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const question = cleanText(body.question, 120);
+      if (!question) fail('Please write the question');
+      const options = [];
+      for (const o of Array.isArray(body.options) ? body.options : []) {
+        const t = cleanText(o, 60);
+        if (t && !options.some((x) => x.toLowerCase() === t.toLowerCase())) options.push(t);
+      }
+      if (options.length < 2 || options.length > 6) fail('A poll needs 2 to 6 different options');
+      if (db.polls.filter((p) => p.groupId === group.id).length >= POLLS_MAX) fail('This group has too many polls. Delete some old ones first.');
+      db.polls.push({ id: nextId('polls'), groupId: group.id, question, options, multi: !!body.multi, closed: false, by: me, createdAt: now(), votes: [] });
+      logActivity(group.id, me, { type: 'poll_add', question });
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'vote_poll': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      if (me === ADMIN_MEMBER) fail("The system admin isn't a member, so can't vote", 403);
+      const poll = findRow('polls', group, body.id, 'This poll was deleted');
+      if (poll.closed) fail('This poll is closed');
+      const choices = [...new Set((Array.isArray(body.choices) ? body.choices : []).filter((c) => Number.isInteger(c) && c >= 0 && c < poll.options.length))];
+      if (!poll.multi && choices.length > 1) fail('Pick just one option');
+      poll.votes = poll.votes.filter((v) => v.m !== me).concat(choices.map((c) => ({ m: me, c })));
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'close_poll': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const poll = findRow('polls', group, body.id, 'This poll was deleted');
+      checkManager(poll, group, me, uid, 'poll');
+      poll.closed = !!body.closed;
+      logActivity(group.id, me, { type: body.closed ? 'poll_close' : 'poll_reopen', question: poll.question });
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'delete_poll': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const poll = findRow('polls', group, body.id, 'This poll was already deleted');
+      checkManager(poll, group, me, uid, 'poll');
+      db.polls = db.polls.filter((x) => x !== poll);
+      logActivity(group.id, me, { type: 'poll_delete', question: poll.question });
       bump(group);
       return { ok: true };
     }
@@ -974,6 +1241,31 @@ function seed() {
   add('Souvenirs', 250000, [{ m: priya, a: 250000 }], [{ m: priya, w: 1 }], { category: 'shopping', date: '2026-10-04' });
   spliteasy({ action: 'save_contact', groupId, name: 'Ravi (cab)', kind: 'driver', phone: '+91 98450 12345', info: 'Airport pickup at 6 am' }, ctx);
   spliteasy({ action: 'save_contact', groupId, name: 'Palm Lane Villa', kind: 'hotel', phone: '0832 226 1234', phone2: '+91 99000 11223', info: 'Ask for Mr. Dsouza at the front desk' }, ctx);
+  // Trip tools on the Goa trip (Meera's flat keeps them off).
+  spliteasy({ action: 'trip_settings', groupId, features: ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick'], tripStart: '2026-10-01', tripEnd: '2026-10-06', budget: { total: 10000000, cats: { food: 1500000, fun: 2000000 } }, kittyHolder: me }, ctx);
+  for (const m of [me, arun, priya, karthik]) {
+    spliteasy({ action: 'save_payment', groupId, kind: 'kitty_in', from: m, to: me, currency: 'INR', amount: 300000, date: '2026-10-02', note: '' }, ctx);
+  }
+  add('Shack lunch', 180000, [{ m: me, a: 180000 }], everyone, { kitty: true, date: '2026-10-03' });
+  add('Water and snacks', 45000, [{ m: me, a: 45000 }], everyone, { kitty: true, date: '2026-10-04', category: 'food' });
+  const item = (text, kind, assignee = null, done = false) => {
+    spliteasy({ action: 'save_item', groupId, text, kind, assignee }, ctx);
+    if (done) spliteasy({ action: 'toggle_item', groupId, id: db.ids.checklist, done: true }, ctx);
+  };
+  item('Sunscreen', 'pack', null, true);
+  item('Power bank', 'pack', arun);
+  item('Swimwear', 'pack');
+  item('Book the scuba slot', 'todo', priya, true);
+  item('Rent two scooters', 'todo', me);
+  const plan = (day, time, title, place = '', extra = {}) => spliteasy({ action: 'save_plan', groupId, day, time, title, place, ...extra }, ctx);
+  plan('2026-10-01', '06:00', 'Airport pickup', 'Goa International Airport', { contactId: 1 });
+  plan('2026-10-01', '14:00', 'Check in at the villa', 'Palm Lane, Anjuna', { contactId: 2, details: 'Keys with Mr. Dsouza' });
+  plan('2026-10-02', '09:30', 'Scuba diving', 'Grande Island');
+  plan('2026-10-03', '', 'Beach day', 'Baga Beach');
+  spliteasy({ action: 'create_poll', groupId, question: 'Dinner tonight?', options: ['Seafood shack', 'Italian at the villa', 'Street food'] }, ctx);
+  spliteasy({ action: 'vote_poll', groupId, id: db.ids.polls, choices: [0] }, ctx);
+  db.polls.at(-1).votes.push({ m: arun, c: 0 }, { m: priya, c: 2 });
+
   db.ideas.push(
     { id: nextId('ideas'), body: 'Receipt photos on expenses', app: 'spliteasy', priority: 2, status: 'planned', createdAt: now() - 86400, updatedAt: now() },
     { id: nextId('ideas'), body: 'Recurring expenses for the flat rent', app: 'spliteasy', priority: 1, status: 'new', createdAt: now(), updatedAt: now() },

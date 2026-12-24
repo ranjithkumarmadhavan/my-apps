@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import qrcode from 'qrcode-generator';
-import { api } from '../lib/api';
+import { send } from '../lib/outbox';
 import { navigate } from '../lib/router';
 import { formatMoney, toMajorString, toMinor } from '../lib/money';
 import { people, useGroup } from '../lib/useGroup';
@@ -60,8 +60,8 @@ function PaymentForm({ state, query }) {
     if (!amount) return setError('Please enter a valid amount');
     setBusy(true);
     try {
-      await api('save_payment', { groupId: group.id, from, to, currency, amount, date, note });
-      toast('Payment recorded');
+      const res = await send('save_payment', { groupId: group.id, from, to, currency, amount, date, note });
+      toast(res.queued ? "Saved on this phone. It'll sync when you're back online." : 'Payment recorded');
       navigate(back, { replace: true });
     } catch (err) {
       setError(err.message);
