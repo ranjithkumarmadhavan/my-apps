@@ -1,5 +1,5 @@
 Options -Indexes
 # Included by other PHP files only; never run directly.
-<FilesMatch "^(on-account-delete|files)\.php$">
+<FilesMatch "^(on-account-delete|files|push|cron)\.php$">
   Require all denied
 </FilesMatch>

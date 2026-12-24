@@ -58,3 +58,64 @@ self.addEventListener('fetch', (event) => {
     ),
   );
 });
+
+// ---------- phone notifications ----------
+// The server sends { title, body, url, tag }. Messages for the same group share a tag, so a burst
+// of changes replaces one notification quietly instead of buzzing for each.
+
+self.addEventListener('push', (event) => {
+  let msg = {};
+  try {
+    msg = event.data ? event.data.json() : {};
+  } catch {
+    msg = { body: event.data ? event.data.text() : '' };
+  }
+  const scope = self.registration.scope;
+  event.waitUntil(
+    self.registration.getNotifications({ tag: msg.tag }).then((open) =>
+      self.registration.showNotification(msg.title || 'SplitEasy', {
+        body: msg.body || '',
+        tag: msg.tag || undefined,
+        renotify: false,
+        silent: open.length > 0, // already showing one for this group: update it without a sound
+        icon: new URL('icons/icon-192.png', scope).href,
+        badge: new URL('icons/badge-96.png', scope).href,
+        data: { url: msg.url || scope },
+      }),
+    ),
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const target = new URL(event.notification.data?.url || './', self.location.origin).href;
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((wins) => {
+      const win = wins.find((w) => w.url.startsWith(self.registration.scope));
+      if (win) {
+        // The app routes in place (no reload), so unsaved work in another screen isn't lost.
+        win.postMessage({ type: 'open', url: target });
+        return win.focus();
+      }
+      return self.clients.openWindow(target);
+    }),
+  );
+});
+
+// The browser renewed the subscription: tell the server the new one.
+self.addEventListener('pushsubscriptionchange', (event) => {
+  const old = event.oldSubscription;
+  event.waitUntil(
+    (event.newSubscription
+      ? Promise.resolve(event.newSubscription)
+      : self.registration.pushManager.subscribe(old ? old.options : { userVisibleOnly: true })
+    ).then((sub) =>
+      fetch(new URL('api/index.php', self.registration.scope).href, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+        body: JSON.stringify({ action: 'push_subscribe', ...sub.toJSON() }),
+      }),
+    ).catch(() => {}),
+  );
+});

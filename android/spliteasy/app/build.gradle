@@ -33,7 +33,7 @@ def twaManifest = [
     navigationDividerColor: '#0F9D6B', // The navbar divider color.
     navigationDividerColorDark: '#0E1311', // The dark navbar divider color.
     backgroundColor: '#F5F7F6', // The color used for the splash screen background.
-    enableNotifications: false, // Set to true to enable notification delegation.
+    enableNotifications: true, // Set to true to enable notification delegation.
     // Every shortcut must include the following fields:
     // - name: String that will show up in the shortcut.
     // - short_name: Shorter string used if |name| is too long.
@@ -57,7 +57,7 @@ android {
         applicationId "com.ranjithkumarmadhavan.spliteasy"
         minSdkVersion 24
         targetSdkVersion 36
-        versionCode 1
+        versionCode 2
         versionName "1.0.0"
 
         // The name for the application

@@ -34,6 +34,14 @@ export function registerServiceWorker() {
       // Registration failure just means no offline shell; the app still works.
     }
   });
+  // A tapped notification: open its screen in this window.
+  navigator.serviceWorker.addEventListener('message', (event) => {
+    if (event.data?.type !== 'open') return;
+    const url = new URL(event.data.url, window.location.origin);
+    if (url.origin !== window.location.origin || !url.pathname.startsWith(BASE)) return;
+    window.history.pushState(null, '', url.pathname + url.search);
+    window.dispatchEvent(new Event('spliteasy:navigate'));
+  });
   let reloading = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (reloading) return;

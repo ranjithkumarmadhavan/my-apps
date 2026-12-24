@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { refreshPush } from './lib/push';
 import { auth } from './lib/api';
 import { match, useRoute } from './lib/router';
 import { Spinner } from './components/ui.jsx';
@@ -108,6 +109,9 @@ function Screens() {
 }
 
 function SignedIn({ user, setUser, path, query }) {
+  useEffect(() => {
+    refreshPush();
+  }, [user.id]);
   let p;
   if ((p = match('/', path)) || (p = match('', path))) return <GroupsScreen user={user} />;
   if (user.isAdmin && match('/admin', path)) return <AdminScreen tab={query.get('tab') ?? 'overview'} user={user} />;
