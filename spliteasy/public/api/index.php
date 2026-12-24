@@ -13,6 +13,7 @@
 declare(strict_types=1);
 
 require __DIR__ . '/../../api/lib/bootstrap.php';
+require_once __DIR__ . '/files.php';
 
 const MAX_AMOUNT = 100000000000;
 const SPLIT_TYPES = ['equal', 'exact', 'shares', 'percent'];
@@ -24,10 +25,14 @@ const CONTACTS_PER_GROUP = 100;
 const CONTACT_KINDS = ['driver', 'hotel', 'guide', 'food', 'emergency', 'other'];
 const IDEA_APPS = ['spliteasy', 'site', 'new', 'other'];
 const IDEA_STATUSES = ['new', 'planned', 'done'];
-const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick']; // optional trip tools, per group
+const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick', 'docs']; // optional trip tools, per group
 const CHECKLIST_MAX = 300;
 const PLAN_MAX = 300;
 const POLLS_MAX = 100;
+const DOCS_MAX = 50;
+const DOC_BYTES = 10485760; // 10 MB per file
+const DOC_KINDS = ['flight', 'stay', 'cab', 'train', 'entry', 'other'];
+const IMAGE_MAX_SIDE = 2400;
 const ADMIN_MEMBER = 0; // member id used for changes by the system admin, who is never a member
 const ADMIN_LIST_LIMIT = 200;
 
@@ -222,6 +227,27 @@ const SPLITEASY_SCHEMA = [
         PRIMARY KEY (poll_id, member_id, choice),
         FOREIGN KEY (poll_id) REFERENCES se_polls(id) ON DELETE CASCADE
     ) ENGINE=InnoDB',
+    // tickets & documents (2026-12)
+    'CREATE TABLE IF NOT EXISTS se_docs (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        group_id INT UNSIGNED NOT NULL,
+        title VARCHAR(80) NOT NULL,
+        kind VARCHAR(8) NOT NULL,
+        day_from DATE NULL,
+        day_to DATE NULL,
+        time CHAR(5) NOT NULL DEFAULT \'\',
+        plan_id INT UNSIGNED NULL,
+        private TINYINT(1) NOT NULL DEFAULT 0,
+        file VARCHAR(40) NOT NULL,
+        mime VARCHAR(30) NOT NULL,
+        size INT UNSIGNED NOT NULL,
+        version INT UNSIGNED NOT NULL DEFAULT 1,
+        created_by INT UNSIGNED NOT NULL,
+        created_at INT NOT NULL,
+        updated_at INT NOT NULL,
+        INDEX (group_id),
+        FOREIGN KEY (group_id) REFERENCES se_groups(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
 ];
 
 $in = input();
@@ -509,6 +535,11 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
         if (isset($polls[$pid]['votes'][$c])) $polls[$pid]['votes'][$c][] = (int) $v['member_id'];
     }
 
+    // Private documents are seen only by whoever added them (not even by the system admin).
+    $st = $db->prepare('SELECT * FROM se_docs WHERE group_id = ? AND (private = 0 OR created_by = ?) ORDER BY id');
+    $st->execute([$gid, $meId]);
+    $docs = array_map('doc_view', $st->fetchAll());
+
     $st = $db->prepare('SELECT * FROM se_activity WHERE group_id = ? ORDER BY id DESC LIMIT ' . ACTIVITY_LIMIT);
     $st->execute([$gid]);
     $activity = array_map(fn ($a) => [
@@ -544,6 +575,7 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
         'checklist' => $checklist,
         'plan' => $plan,
         'polls' => array_values($polls),
+        'docs' => $docs,
         'activity' => $activity,
     ];
 }
@@ -657,6 +689,82 @@ function find_row(PDO $db, string $table, array $group, $id, string $gone): arra
     $row = $st->fetch();
     if (!$row) fail($gone, 409);
     return $row;
+}
+
+function doc_view(array $d): array
+{
+    return [
+        'id' => (int) $d['id'],
+        'title' => $d['title'],
+        'kind' => $d['kind'],
+        'from' => $d['day_from'],
+        'to' => $d['day_to'],
+        'time' => $d['time'],
+        'planId' => $d['plan_id'] === null ? null : (int) $d['plan_id'],
+        'private' => (bool) $d['private'],
+        'mime' => $d['mime'],
+        'size' => (int) $d['size'],
+        'version' => (int) $d['version'],
+        'by' => (int) $d['created_by'],
+        'createdAt' => (int) $d['created_at'],
+    ];
+}
+
+/** A document the caller may see: someone else's private one answers like a deleted one. */
+function find_doc(PDO $db, array $group, int $me, $id, string $gone): array
+{
+    $row = find_row($db, 'se_docs', $group, $id, $gone);
+    if ((int) $row['private'] && (int) $row['created_by'] !== $me) fail($gone, 409);
+    return $row;
+}
+
+/** Shared documents are changed by whoever added them, the group's creator or the system admin. */
+function check_doc_change(array $row, array $group, int $me, int $uid): void
+{
+    if ((int) $row['created_by'] !== $me && ((int) $row['private'] || ((int) $group['owner_id'] !== $uid && $me !== ADMIN_MEMBER))) {
+        fail('Only the person who added this or the group creator can change it', 403);
+    }
+}
+
+/**
+ * Checks an uploaded file ({ data: base64 }) and saves it. Photos are re-saved as JPEG (at most
+ * IMAGE_MAX_SIDE px), which also drops hidden data such as the GPS location; PDFs are kept as they are.
+ * Returns [stored name, mime, size].
+ */
+function store_doc_file(int $groupId, $file): array
+{
+    $data = is_array($file) ? base64_decode((string) ($file['data'] ?? ''), true) : false;
+    if ($data === false || $data === '') fail('Please choose a photo or PDF');
+    if (strlen($data) > DOC_BYTES) fail('That file is too big. The limit is 10 MB.');
+    $mime = (string) (new finfo(FILEINFO_MIME_TYPE))->buffer($data);
+    if ($mime === 'application/pdf' && str_starts_with($data, '%PDF-')) {
+        $ext = 'pdf';
+    } elseif (in_array($mime, ['image/jpeg', 'image/png', 'image/webp', 'image/gif'], true)) {
+        $img = @imagecreatefromstring($data);
+        if (!$img) fail("That photo couldn't be read. Try a screenshot of it instead.");
+        $w = imagesx($img);
+        $h = imagesy($img);
+        $scale = min(1, IMAGE_MAX_SIDE / max($w, $h));
+        $nw = max(1, (int) round($w * $scale));
+        $nh = max(1, (int) round($h * $scale));
+        $out = imagecreatetruecolor($nw, $nh);
+        imagefill($out, 0, 0, imagecolorallocate($out, 255, 255, 255)); // transparent PNGs get a white background
+        imagecopyresampled($out, $img, 0, 0, 0, 0, $nw, $nh, $w, $h);
+        ob_start();
+        imagejpeg($out, null, 85);
+        $data = (string) ob_get_clean();
+        $ext = 'jpg';
+        $mime = 'image/jpeg';
+    } else {
+        fail('Only photos (JPG, PNG) and PDFs can be added');
+    }
+    $base = se_files_dir();
+    $dir = se_group_dir($groupId);
+    if (!is_dir($dir) && !@mkdir($dir, 0700, true)) fail("Couldn't save the file. Please try again.", 500);
+    if (!is_file("$base/.htaccess")) @file_put_contents("$base/.htaccess", "Require all denied\n");
+    $name = bin2hex(random_bytes(16)) . '.' . $ext;
+    if (@file_put_contents("$dir/$name", $data) === false) fail("Couldn't save the file. Please try again.", 500);
+    return [$name, $mime, strlen($data)];
 }
 
 function idea_view(array $i): array
@@ -783,6 +891,7 @@ switch ($action) {
         if ((int) $group['owner_id'] !== $uid) fail('Only the person who created the group can delete it', 403);
         $db->prepare('DELETE FROM se_groups WHERE id = ?')->execute([$group['id']]);
         $db->commit();
+        se_remove_group_files((int) $group['id']);
         reply(['ok' => true]);
 
     case 'reset_invite':
@@ -1214,6 +1323,7 @@ switch ($action) {
         $row = find_row($db, 'se_plan', $group, $in['id'] ?? 0, 'This plan was already deleted');
         if ((int) $row['version'] !== (int) ($in['version'] ?? 0)) fail('Someone else just changed this plan. Close it to see their version.', 409);
         $db->prepare('DELETE FROM se_plan WHERE id = ?')->execute([$row['id']]);
+        $db->prepare('UPDATE se_docs SET plan_id = NULL WHERE plan_id = ?')->execute([$row['id']]);
         log_activity($db, (int) $group['id'], $me, ['type' => 'plan_delete', 'title' => $row['title'], 'day' => $row['day']]);
         bump($db, (int) $group['id']);
         $db->commit();
@@ -1279,6 +1389,72 @@ switch ($action) {
         bump($db, (int) $group['id']);
         $db->commit();
         reply(['ok' => true]);
+
+    case 'save_doc':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $gid = (int) $group['id'];
+        $title = clean_text($in['title'] ?? '', 80);
+        if ($title === '') fail('Please give it a name');
+        $kind = in_array($in['kind'] ?? '', DOC_KINDS, true) ? $in['kind'] : 'other';
+        $from = optional_date($in['from'] ?? null);
+        $to = $from === null ? null : (optional_date($in['to'] ?? null) ?? $from);
+        if ($from !== null && $to < $from) fail('The end date is before the start date');
+        if ($from !== null && (strtotime($to) - strtotime($from)) / 86400 > 366) fail('Dates can cover a year at most');
+        $time = $from === null ? '' : valid_time($in['time'] ?? '');
+        $plan = $in['planId'] ?? null;
+        if ($plan !== null) {
+            $st = $db->prepare('SELECT id FROM se_plan WHERE id = ? AND group_id = ?');
+            $st->execute([is_int($plan) ? $plan : 0, $gid]);
+            $plan = $st->fetchColumn() ? (int) $plan : null;
+        }
+        $private = !empty($in['private']);
+        $id = (int) ($in['id'] ?? 0);
+        if ($id) {
+            $row = find_doc($db, $group, $me, $id, 'This document was deleted by someone else');
+            check_doc_change($row, $group, $me, $uid);
+            if ((int) $row['version'] !== (int) ($in['version'] ?? 0)) fail('Someone else just changed this. Close it to see their version.', 409);
+            if ($private !== (bool) $row['private'] && (int) $row['created_by'] !== $me) fail('Only the person who added this can change who sees it', 403);
+            $db->prepare('UPDATE se_docs SET title = ?, kind = ?, day_from = ?, day_to = ?, time = ?, plan_id = ?, private = ?, version = version + 1, updated_at = ? WHERE id = ?')
+                ->execute([$title, $kind, $from, $to, $time, $plan, (int) $private, time(), $id]);
+            $shared = !$private || !$row['private'];
+        } else {
+            $st = $db->prepare('SELECT COUNT(*) FROM se_docs WHERE group_id = ?');
+            $st->execute([$gid]);
+            if ((int) $st->fetchColumn() >= DOCS_MAX) fail('This group has ' . DOCS_MAX . ' documents already. Delete some old ones first.');
+            [$file, $mime, $size] = store_doc_file($gid, $in['file'] ?? null);
+            try {
+                $db->prepare('INSERT INTO se_docs (group_id, title, kind, day_from, day_to, time, plan_id, private, file, mime, size, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+                    ->execute([$gid, $title, $kind, $from, $to, $time, $plan, (int) $private, $file, $mime, $size, $me, time(), time()]);
+            } catch (Throwable $e) {
+                se_remove_file($gid, $file);
+                throw $e;
+            }
+            $shared = !$private;
+        }
+        if ($shared) log_activity($db, $gid, $me, ['type' => $id ? 'doc_edit' : 'doc_add', 'title' => $title]); // private ones leave no trace
+        bump($db, $gid);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'delete_doc':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $row = find_doc($db, $group, $me, $in['id'] ?? 0, 'This document was already deleted');
+        check_doc_change($row, $group, $me, $uid);
+        $db->prepare('DELETE FROM se_docs WHERE id = ?')->execute([$row['id']]);
+        if (!(int) $row['private']) log_activity($db, (int) $group['id'], $me, ['type' => 'doc_delete', 'title' => $row['title']]);
+        bump($db, (int) $group['id']);
+        $db->commit();
+        se_remove_file((int) $group['id'], $row['file']);
+        reply(['ok' => true]);
+
+    case 'doc_file':
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid);
+        $row = find_doc($db, $group, $me, $in['id'] ?? 0, 'This document was deleted');
+        $data = @file_get_contents(se_group_dir((int) $group['id']) . '/' . $row['file']);
+        if ($data === false) fail('This file is missing on the server', 404);
+        reply(['id' => (int) $row['id'], 'mime' => $row['mime'], 'data' => base64_encode($data)]);
 
     case 'mentions':
         // Notes that tag the caller and that they haven't looked at yet, newest first.

@@ -1,4 +1,4 @@
-// "Trip" tab: day plan, checklist and polls, each shown only when the group has turned it on.
+// "Trip" tab: day plan, tickets & docs, checklist and polls, each shown only when the group has turned it on.
 import { useState } from 'react';
 import { api } from '../lib/api';
 import { navigate } from '../lib/router';
@@ -7,6 +7,7 @@ import { telHref } from '../lib/phone';
 import { ADMIN_MEMBER } from '../lib/useGroup';
 import { TOOLS, TRIP_TAB_TOOLS, addDays, hasTool, mapsLink, tripDay } from '../lib/trip';
 import { Avatar, ErrorText, Segmented, Sheet, formatDate, todayISO, useToast } from '../components/ui.jsx';
+import DocsView, { PlanDocChips } from './DocsView.jsx';
 
 export const tripViews = (state) => TRIP_TAB_TOOLS.filter((t) => hasTool(state, t));
 
@@ -19,12 +20,13 @@ export default function TripTab({ state, view, reload, adding, onAddDone }) {
         <span className="empty-emoji" aria-hidden>
           🧳
         </span>
-        <p>Turn on the day plan, checklist or polls in Trip tools (⋯ at the top).</p>
+        <p>Turn on the day plan, tickets & docs, checklist or polls in Trip tools (⋯ at the top).</p>
       </div>
     );
   }
   const counts = {
     plan: state.plan?.length ? ` · ${state.plan.length}` : '',
+    docs: state.docs?.length ? ` · ${state.docs.length}` : '',
     checklist: state.checklist?.length ? ` · ${state.checklist.filter((c) => c.done).length}/${state.checklist.length}` : '',
     polls: state.polls?.some((p) => !p.closed) ? ` · ${state.polls.filter((p) => !p.closed).length}` : '',
   };
@@ -37,19 +39,23 @@ export default function TripTab({ state, view, reload, adding, onAddDone }) {
             label="Trip section"
             value={current}
             onChange={(v) => navigate(`/g/${state.group.id}?tab=trip&view=${v}`, { replace: true })}
-            options={views.map((v) => ({ value: v, label: `${tool(v).emoji} ${v === 'plan' ? 'Plan' : tool(v).label}${counts[v]}` }))}
+            options={views.map((v) => ({ value: v, label: `${tool(v).emoji} ${SHORT[v]}${views.length > 3 ? '' : counts[v]}` }))}
           />
         </div>
       )}
       {current === 'plan' && <PlanView state={state} reload={reload} adding={adding} onAddDone={onAddDone} />}
+      {current === 'docs' && <DocsView state={state} reload={reload} adding={adding} onAddDone={onAddDone} />}
       {current === 'checklist' && <ChecklistView state={state} reload={reload} adding={adding} onAddDone={onAddDone} />}
       {current === 'polls' && <PollsView state={state} reload={reload} adding={adding} onAddDone={onAddDone} />}
     </>
   );
 }
 
+const SHORT = { plan: 'Plan', docs: 'Docs', checklist: 'Checklist', polls: 'Polls' };
+
 export const tripFabLabel = (state, view) => {
   const current = tripViews(state).includes(view) ? view : tripViews(state)[0];
+  if (current === 'docs') return 'Add ticket';
   return current === 'checklist' ? 'Add item' : current === 'polls' ? 'New poll' : current === 'plan' ? 'Add to plan' : null;
 };
 
@@ -110,7 +116,7 @@ function PlanView({ state, reload, adding, onAddDone }) {
                           {p.details && <span className="row-sub pre">{p.details}</span>}
                         </span>
                       </button>
-                      {(p.place || c) && (
+                      {(p.place || c || state.docs?.some((d) => d.planId === p.id)) && (
                         <div className="plan-links">
                           {p.place && (
                             <a className="chip" href={mapsLink(p.place)} target="_blank" rel="noreferrer">
@@ -122,6 +128,7 @@ function PlanView({ state, reload, adding, onAddDone }) {
                               📞 {c.name}
                             </a>
                           )}
+                          <PlanDocChips state={state} planId={p.id} />
                         </div>
                       )}
                     </li>

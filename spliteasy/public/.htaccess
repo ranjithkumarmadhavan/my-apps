@@ -8,6 +8,7 @@ RewriteCond %{REQUEST_FILENAME} !-d
 RewriteRule . index.html [L]
 
 AddType application/manifest+json .webmanifest
+AddType text/javascript .mjs
 
 # index.html and the service worker must always be re-checked so new deploys are picked up.
 <IfModule mod_headers.c>

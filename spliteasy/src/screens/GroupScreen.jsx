@@ -16,6 +16,7 @@ import {
   formatDate,
   useToast,
   SyncNote,
+  todayISO,
 } from '../components/ui.jsx';
 import CurrencySelect from '../components/CurrencySelect.jsx';
 import NotesTab, { PinnedStrip } from './NotesTab.jsx';
@@ -23,6 +24,8 @@ import InsightsTab from './InsightsTab.jsx';
 import TripTab, { tripFabLabel, tripViews } from './TripTab.jsx';
 import { BudgetCard, BudgetStrip, ClosedBanner, KittyCard, QuickStrip, SyncCards, ToolsHint, TripToolsSheet } from './TripCards.jsx';
 import SummarySheet from '../components/SummarySheet.jsx';
+import { DocViewerHost, TodayDocsStrip } from './DocsView.jsx';
+import { syncDocCopies } from '../lib/docs';
 import { rememberGroup } from './AddShortcut.jsx';
 import { discardTemp } from '../lib/outbox';
 import { TOOLS, reminderText, whatsappShare } from '../lib/trip';
@@ -31,7 +34,7 @@ import { GROUP_EMOJIS } from './NewGroupScreen.jsx';
 const TABS = [
   { value: 'expenses', label: 'Expenses' },
   { value: 'balances', label: 'Balances' },
-  { value: 'trip', label: 'Trip' }, // only when the day plan, checklist or polls are on
+  { value: 'trip', label: 'Trip' }, // only when the day plan, docs, checklist or polls are on
   { value: 'insights', label: 'Insights' },
   { value: 'notes', label: 'Notes' },
   { value: 'people', label: 'People' },
@@ -46,6 +49,12 @@ export default function GroupScreen({ id, tab, noteId, view, user }) {
   const [addingNote, setAddingNote] = useState(false);
   const [addingTrip, setAddingTrip] = useState(false);
   const adminLook = state?.meId === ADMIN_MEMBER;
+
+  // Keep copies of the tickets needed from today on, so they open without a signal.
+  const docsKey = state?.group.features?.includes('docs') ? (state.docs ?? []).map((d) => d.id).join(',') : null;
+  useEffect(() => {
+    if (docsKey !== null && state && !offline) syncDocCopies(state.group.id, state.docs ?? [], todayISO());
+  }, [docsKey, offline]);
 
   // The app-icon "Add expense" shortcut opens the group used last.
   useEffect(() => {
@@ -162,6 +171,7 @@ export default function GroupScreen({ id, tab, noteId, view, user }) {
         <ClosedBanner state={state} reload={reload} onShare={() => setSummary(true)} />
         <SyncCards state={state} queue={queue} />
         {tab === 'expenses' && !adminView && <ToolsHint state={state} onOpen={() => setTools(true)} />}
+        {tab === 'expenses' && <TodayDocsStrip state={state} />}
         {tab === 'expenses' && <BudgetStrip state={state} />}
         {tab === 'expenses' && <QuickStrip state={state} />}
         {tab === 'expenses' && <PinnedStrip state={state} />}
@@ -212,6 +222,7 @@ export default function GroupScreen({ id, tab, noteId, view, user }) {
       )}
       {tools && <TripToolsSheet state={state} reload={reload} onClose={() => setTools(false)} />}
       {summary && <SummarySheet state={state} onClose={() => setSummary(false)} />}
+      <DocViewerHost />
     </>
   );
 }
@@ -739,6 +750,12 @@ export function describeActivity(a, name, obj) {
       return `${who} closed the trip`;
     case 'trip_reopen':
       return `${who} reopened the trip`;
+    case 'doc_add':
+      return `${who} added “${a.title}” to tickets & docs`;
+    case 'doc_edit':
+      return `${who} changed “${a.title}” in tickets & docs`;
+    case 'doc_delete':
+      return `${who} deleted “${a.title}” from tickets & docs`;
     case 'plan_add':
       return `${who} added “${a.title}” to the plan`;
     case 'plan_edit':

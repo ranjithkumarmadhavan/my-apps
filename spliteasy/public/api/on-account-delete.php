@@ -7,8 +7,11 @@
  *   if nobody else has one, the group is deleted.
  * - Everywhere else the user becomes a name-only guest (UPI ID removed), so the other
  *   members' expenses and balances stay intact.
+ * - Documents they marked "Only me" are deleted, files included; shared ones stay with the group.
  */
 declare(strict_types=1);
+
+require_once __DIR__ . '/files.php';
 
 return function (PDO $db, array $user): void {
     if (!$db->query("SHOW TABLES LIKE 'se_members'")->fetchColumn()) {
@@ -16,6 +19,17 @@ return function (PDO $db, array $user): void {
     }
     $uid = (int) $user['id'];
     $now = time();
+
+    $hasDocs = (bool) $db->query("SHOW TABLES LIKE 'se_docs'")->fetchColumn();
+    if ($hasDocs) {
+        $st = $db->prepare('SELECT d.id, d.group_id, d.file FROM se_docs d JOIN se_members m ON m.id = d.created_by AND m.group_id = d.group_id
+            WHERE m.user_id = ? AND d.private = 1');
+        $st->execute([$uid]);
+        foreach ($st->fetchAll() as $d) {
+            $db->prepare('DELETE FROM se_docs WHERE id = ?')->execute([$d['id']]);
+            se_remove_file((int) $d['group_id'], $d['file']);
+        }
+    }
 
     $st = $db->prepare('SELECT id FROM se_groups WHERE owner_id = ? FOR UPDATE');
     $st->execute([$uid]);
@@ -27,6 +41,7 @@ return function (PDO $db, array $user): void {
             $db->prepare('UPDATE se_groups SET owner_id = ? WHERE id = ?')->execute([$next, $gid]);
         } else {
             $db->prepare('DELETE FROM se_groups WHERE id = ?')->execute([$gid]); // everything else cascades
+            se_remove_group_files((int) $gid);
         }
     }
 

@@ -53,6 +53,15 @@ export async function cacheSet(key, value) {
   }
 }
 
+export async function cacheDelete(key) {
+  if (own(key) === null) return;
+  try {
+    await run('readwrite', (s) => s.delete(own(key)));
+  } catch {
+    // storage blocked
+  }
+}
+
 export async function cacheClear() {
   try {
     await run('readwrite', (s) => s.clear());

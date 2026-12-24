@@ -7,6 +7,7 @@
 //   demo@spliteasy.test / demo1234   system admin here, with a sample trip
 //   meera@spliteasy.test / meera1234 ordinary user, with her own group
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { crc32, deflateSync } from 'node:zlib';
 import { allocate, MAX_AMOUNT } from '../src/lib/money.js';
 
 const SESSION_COOKIE = 'apps_session';
@@ -19,10 +20,13 @@ const CONTACTS_PER_GROUP = 100;
 const CONTACT_KINDS = ['driver', 'hotel', 'guide', 'food', 'emergency', 'other'];
 const IDEA_APPS = ['spliteasy', 'site', 'new', 'other'];
 const IDEA_STATUSES = ['new', 'planned', 'done'];
-const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick']; // optional trip tools, per group
+const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick', 'docs']; // optional trip tools, per group
 const CHECKLIST_MAX = 300;
 const PLAN_MAX = 300;
 const POLLS_MAX = 100;
+const DOCS_MAX = 50;
+const DOC_BYTES = 10485760; // 10 MB per file
+const DOC_KINDS = ['flight', 'stay', 'cab', 'train', 'entry', 'other'];
 const ADMIN_EMAILS = ['demo@spliteasy.test']; // the PHP has the real one
 const ADMIN_MEMBER = 0; // member id used for changes by the system admin, who is never a member
 const ADMIN_LIST_LIMIT = 200;
@@ -93,6 +97,8 @@ const db = {
   checklist: [], // { id, groupId, text, kind: pack|todo, assignee, done, doneBy, by, createdAt, updatedAt }
   plan: [], // { id, groupId, day, time, title, place, contactId, details, version, by, createdAt, updatedAt }
   polls: [], // { id, groupId, question, options, multi, closed, by, createdAt, votes: [{ m, c }] }
+  docs: [], // { id, groupId, title, kind, from, to, time, planId, private, file, mime, size, version, by, createdAt, updatedAt }
+  files: new Map(), // stored name -> Buffer (the PHP keeps them in a folder outside the website)
   ideas: [], // admin's idea board { id, body, app, priority, status, createdAt, updatedAt }
   activity: [], // { id, groupId, by, at, ...data }
   ids: {},
@@ -312,13 +318,16 @@ async function auth(body, ctx) {
 
 /** Mirrors spliteasy/public/api/on-account-delete.php. */
 function spliteasyDeleteUser(user) {
+  const mine = new Set(db.members.filter((m) => m.userId === user.id).map((m) => m.id));
+  for (const d of db.docs.filter((x) => x.private && mine.has(x.by))) db.files.delete(d.file);
+  db.docs = db.docs.filter((x) => !(x.private && mine.has(x.by)));
   for (const g of db.groups.filter((x) => x.ownerId === user.id)) {
     const heir = db.members
       .filter((m) => m.groupId === g.id && m.userId !== null && m.userId !== user.id && !m.removed)
       .sort((a, b) => a.id - b.id)[0];
     if (heir) g.ownerId = heir.userId;
     else {
-      for (const k of ['members', 'expenses', 'payments', 'notes', 'contacts', 'checklist', 'plan', 'polls', 'activity']) db[k] = db[k].filter((x) => x.groupId !== g.id);
+      for (const k of ['members', 'expenses', 'payments', 'notes', 'contacts', 'checklist', 'plan', 'polls', 'docs', 'activity']) db[k] = db[k].filter((x) => x.groupId !== g.id);
       db.groups = db.groups.filter((x) => x !== g);
     }
   }
@@ -438,6 +447,10 @@ function groupState(group, meId, uid) {
         options: [...p.options],
         votes: p.options.map((_, c) => votes.filter((v) => v.c === c).map((v) => v.m).sort((x, y) => x - y)),
       })),
+    docs: db.docs
+      .filter((d) => d.groupId === gid && (!d.private || d.by === meId))
+      .sort((a, b) => a.id - b.id)
+      .map(({ id, title, kind, from, to, time, planId, private: priv, mime, size, version, by, createdAt }) => ({ id, title, kind, from, to, time, planId, private: priv, mime, size, version, by, createdAt })),
     activity: db.activity
       .filter((a) => a.groupId === gid)
       .sort((a, b) => b.id - a.id)
@@ -533,6 +546,32 @@ function findRow(table, group, id, gone) {
   return row;
 }
 
+/** A document the caller may see: someone else's private one answers like a deleted one. */
+function findDoc(group, me, id, gone) {
+  const row = findRow('docs', group, id, gone);
+  if (row.private && row.by !== me) fail(gone, 409);
+  return row;
+}
+function checkDocChange(row, group, me, uid) {
+  if (row.by !== me && (row.private || (group.ownerId !== uid && me !== ADMIN_MEMBER))) fail('Only the person who added this or the group creator can change it', 403);
+}
+/** Checks an uploaded file; the PHP also re-saves photos as JPEG, which the mock skips. */
+function storeDocFile(file) {
+  const data = typeof file?.data === 'string' && /^[A-Za-z0-9+/]*={0,2}$/.test(file.data) ? Buffer.from(file.data, 'base64') : null;
+  if (!data?.length) fail('Please choose a photo or PDF');
+  if (data.length > DOC_BYTES) fail('That file is too big. The limit is 10 MB.');
+  const head = data.subarray(0, 12);
+  const mime = head.subarray(0, 5).toString('latin1') === '%PDF-' ? 'application/pdf'
+    : head[0] === 0xff && head[1] === 0xd8 ? 'image/jpeg'
+    : head.subarray(1, 4).toString('latin1') === 'PNG' ? 'image/png'
+    : head.subarray(0, 4).toString('latin1') === 'RIFF' && head.subarray(8, 12).toString('latin1') === 'WEBP' ? 'image/webp'
+    : null;
+  if (!mime) fail('Only photos (JPG, PNG) and PDFs can be added');
+  const name = randomBytes(16).toString('hex') + (mime === 'application/pdf' ? '.pdf' : '.jpg');
+  db.files.set(name, data);
+  return [name, mime, data.length];
+}
+
 function spliteasy(body, ctx) {
   const user = requireUser(ctx);
   const uid = user.id;
@@ -625,7 +664,8 @@ function spliteasy(body, ctx) {
     case 'delete_group': {
       const [group] = membership(Number(body.id), uid);
       if (group.ownerId !== uid) fail('Only the person who created the group can delete it', 403);
-      for (const k of ['members', 'expenses', 'payments', 'notes', 'contacts', 'checklist', 'plan', 'polls', 'activity']) db[k] = db[k].filter((x) => x.groupId !== group.id);
+      for (const d of db.docs.filter((x) => x.groupId === group.id)) db.files.delete(d.file);
+      for (const k of ['members', 'expenses', 'payments', 'notes', 'contacts', 'checklist', 'plan', 'polls', 'docs', 'activity']) db[k] = db[k].filter((x) => x.groupId !== group.id);
       db.groups = db.groups.filter((g) => g !== group);
       return { ok: true };
     }
@@ -991,6 +1031,7 @@ function spliteasy(body, ctx) {
       const row = findRow('plan', group, body.id, 'This plan was already deleted');
       if (row.version !== Number(body.version ?? 0)) fail('Someone else just changed this plan. Close it to see their version.', 409);
       db.plan = db.plan.filter((x) => x !== row);
+      for (const d of db.docs) if (d.planId === row.id) d.planId = null;
       logActivity(group.id, me, { type: 'plan_delete', title: row.title, day: row.day });
       bump(group);
       return { ok: true };
@@ -1043,6 +1084,58 @@ function spliteasy(body, ctx) {
       logActivity(group.id, me, { type: 'poll_delete', question: poll.question });
       bump(group);
       return { ok: true };
+    }
+
+    case 'save_doc': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const title = cleanText(body.title, 80);
+      if (!title) fail('Please give it a name');
+      const kind = DOC_KINDS.includes(body.kind) ? body.kind : 'other';
+      const from = optionalDate(body.from);
+      const to = from === null ? null : optionalDate(body.to) ?? from;
+      if (from !== null && to < from) fail('The end date is before the start date');
+      if (from !== null && (Date.parse(to) - Date.parse(from)) / 86400000 > 366) fail('Dates can cover a year at most');
+      const time = from === null ? '' : validTime(body.time);
+      let planId = body.planId ?? null;
+      if (planId !== null) planId = db.plan.some((p) => p.id === planId && p.groupId === group.id) ? planId : null;
+      const priv = !!body.private;
+      const id = Number(body.id ?? 0);
+      let shared;
+      if (id) {
+        const row = findDoc(group, me, id, 'This document was deleted by someone else');
+        checkDocChange(row, group, me, uid);
+        if (row.version !== Number(body.version ?? 0)) fail('Someone else just changed this. Close it to see their version.', 409);
+        if (priv !== row.private && row.by !== me) fail('Only the person who added this can change who sees it', 403);
+        shared = !priv || !row.private;
+        Object.assign(row, { title, kind, from, to, time, planId, private: priv, version: row.version + 1, updatedAt: now() });
+      } else {
+        if (db.docs.filter((d) => d.groupId === group.id).length >= DOCS_MAX) fail(`This group has ${DOCS_MAX} documents already. Delete some old ones first.`);
+        const [file, mime, size] = storeDocFile(body.file);
+        db.docs.push({ id: nextId('docs'), groupId: group.id, title, kind, from, to, time, planId, private: priv, file, mime, size, version: 1, by: me, createdAt: now(), updatedAt: now() });
+        shared = !priv;
+      }
+      if (shared) logActivity(group.id, me, { type: id ? 'doc_edit' : 'doc_add', title });
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'delete_doc': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const row = findDoc(group, me, body.id, 'This document was already deleted');
+      checkDocChange(row, group, me, uid);
+      db.docs = db.docs.filter((x) => x !== row);
+      db.files.delete(row.file);
+      if (!row.private) logActivity(group.id, me, { type: 'doc_delete', title: row.title });
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'doc_file': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const row = findDoc(group, me, body.id, 'This document was deleted');
+      const data = db.files.get(row.file);
+      if (!data) fail('This file is missing on the server', 404);
+      return { id: row.id, mime: row.mime, data: data.toString('base64') };
     }
 
     case 'mentions': {
@@ -1216,6 +1309,58 @@ function spliteasy(body, ctx) {
 
 // ---------- seed ----------
 
+/** A one-page PDF with a few lines of text, for the sample documents. */
+function samplePdf(lines) {
+  const text = lines.map((l, i) => `BT /F1 ${i ? 16 : 26} Tf 60 ${740 - i * 40} Td (${l}) Tj ET`).join('\n');
+  const objs = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    `<< /Length ${text.length} >>\nstream\n${text}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  let out = '%PDF-1.4\n';
+  const offsets = objs.map((o, i) => {
+    const at = out.length;
+    out += `${i + 1} 0 obj\n${o}\nendobj\n`;
+    return at;
+  });
+  const xref = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+  return Buffer.from(out, 'latin1');
+}
+
+/** A small PNG that looks a bit like a booking with a QR code, for the sample documents. */
+function samplePng(w = 600, h = 800) {
+  const raw = Buffer.alloc((w * 3 + 1) * h);
+  for (let y = 0; y < h; y++) {
+    raw[y * (w * 3 + 1)] = 0;
+    for (let x = 0; x < w; x++) {
+      let c = [255, 255, 255];
+      if (y < 140) c = [15, 140, 100];
+      else if (x > 150 && x < 450 && y > 300 && y < 600) {
+        const cell = ((Math.floor((x - 150) / 20) * 7 + Math.floor((y - 300) / 20) * 13) % 5) < 2;
+        c = cell ? [20, 20, 20] : [255, 255, 255];
+      } else if (y > 180 && y < 260 && x > 60 && x < 540 && (y - 180) % 40 < 16) c = [200, 205, 210];
+      raw.set(c, y * (w * 3 + 1) + 1 + x * 3);
+    }
+  }
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    const td = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(td) >>> 0);
+    return Buffer.concat([len, td, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr.set([8, 2, 0, 0, 0], 8);
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+}
+
 function seed() {
   const ctx = { cookie: null, setCookie: (v) => (ctx.cookie = v) };
   auth({ action: 'signup', name: 'Ranjith', email: 'demo@spliteasy.test', password: 'demo1234' }, ctx);
@@ -1242,7 +1387,7 @@ function seed() {
   spliteasy({ action: 'save_contact', groupId, name: 'Ravi (cab)', kind: 'driver', phone: '+91 98450 12345', info: 'Airport pickup at 6 am' }, ctx);
   spliteasy({ action: 'save_contact', groupId, name: 'Palm Lane Villa', kind: 'hotel', phone: '0832 226 1234', phone2: '+91 99000 11223', info: 'Ask for Mr. Dsouza at the front desk' }, ctx);
   // Trip tools on the Goa trip (Meera's flat keeps them off).
-  spliteasy({ action: 'trip_settings', groupId, features: ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick'], tripStart: '2026-10-01', tripEnd: '2026-10-06', budget: { total: 10000000, cats: { food: 1500000, fun: 2000000 } }, kittyHolder: me }, ctx);
+  spliteasy({ action: 'trip_settings', groupId, features: ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick', 'docs'], tripStart: '2026-10-01', tripEnd: '2026-10-06', budget: { total: 10000000, cats: { food: 1500000, fun: 2000000 } }, kittyHolder: me }, ctx);
   for (const m of [me, arun, priya, karthik]) {
     spliteasy({ action: 'save_payment', groupId, kind: 'kitty_in', from: m, to: me, currency: 'INR', amount: 300000, date: '2026-10-02', note: '' }, ctx);
   }
@@ -1262,6 +1407,10 @@ function seed() {
   plan('2026-10-01', '14:00', 'Check in at the villa', 'Palm Lane, Anjuna', { contactId: 2, details: 'Keys with Mr. Dsouza' });
   plan('2026-10-02', '09:30', 'Scuba diving', 'Grande Island');
   plan('2026-10-03', '', 'Beach day', 'Baga Beach');
+  const doc = (title, kind, file, extra = {}) => spliteasy({ action: 'save_doc', groupId, title, kind, file: { data: file.toString('base64') }, ...extra }, ctx);
+  doc('IndiGo 6E-512 BLR → GOI', 'flight', samplePdf(['IndiGo  6E-512', 'BLR  ->  GOI', 'Thu 1 Oct 2026  04:10', 'PNR  K7X2QP', 'Seat 14C']), { from: '2026-10-01', time: '04:10', planId: 1 });
+  doc('Palm Lane Villa booking', 'stay', samplePng(), { from: '2026-10-01', to: '2026-10-06' });
+  doc('Travel insurance', 'other', samplePdf(['Travel insurance', 'Policy TI-2026-55812', 'Valid 1-6 Oct 2026']));
   spliteasy({ action: 'create_poll', groupId, question: 'Dinner tonight?', options: ['Seafood shack', 'Italian at the villa', 'Street food'] }, ctx);
   spliteasy({ action: 'vote_poll', groupId, id: db.ids.polls, choices: [0] }, ctx);
   db.polls.at(-1).votes.push({ m: arun, c: 0 }, { m: priya, c: 2 });

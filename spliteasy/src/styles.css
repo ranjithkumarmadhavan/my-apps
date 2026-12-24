@@ -2605,3 +2605,215 @@ a.chip:hover {
 .page > .note + .quick-picks {
   margin: 0 0 16px;
 }
+
+/* ---------- tickets & docs ---------- */
+.docs-section {
+  margin-top: 4px;
+}
+
+.docs-section.today .list {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 1px var(--brand);
+}
+
+.doc-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 8px;
+}
+
+.doc-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 8px 12px 14px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.doc-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  font-size: 1.3rem;
+}
+
+.doc-icon.big {
+  width: 56px;
+  height: 56px;
+  font-size: 1.8rem;
+}
+
+.doc-meta .saved {
+  color: var(--pos);
+}
+
+.doc-row.done .row-title {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+
+.doc-row.done .doc-icon {
+  opacity: 0.55;
+}
+
+.docs-foot {
+  margin: 12px 4px 0;
+}
+
+.doc-drop {
+  width: 100%;
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 22px 16px;
+  border: 2px dashed var(--border);
+  border-radius: 16px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  text-align: center;
+  cursor: pointer;
+}
+
+.doc-drop > span:first-child {
+  font-size: 2rem;
+}
+
+.doc-drop:hover,
+.doc-drop:focus-visible {
+  border-color: var(--brand);
+}
+
+.doc-picked {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+}
+
+.doc-picked img {
+  flex: none;
+  width: 56px;
+  height: 56px;
+  object-fit: cover;
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.doc-picked .row-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.today-docs .chip {
+  font-weight: 600;
+}
+
+.doc-viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  background: #111;
+  color: #fff;
+}
+
+.doc-viewer-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: max(8px, env(safe-area-inset-top)) 8px 8px;
+  background: rgba(0, 0, 0, 0.6);
+}
+
+.doc-viewer-bar h2 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 1rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-viewer-bar .icon-btn {
+  color: #fff;
+  font-size: 1.4rem;
+  line-height: 1;
+}
+
+.doc-viewer-bar .icon-btn:disabled {
+  opacity: 0.35;
+}
+
+.doc-viewer-actions {
+  display: flex;
+  flex: none;
+}
+
+.doc-viewer-body {
+  flex: 1;
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.doc-image {
+  display: block;
+  max-width: none;
+  margin: 0 auto;
+  background: #fff;
+}
+
+.doc-pages {
+  display: grid;
+  gap: 8px;
+  margin: 0 auto;
+  padding: 8px 0;
+  max-width: none;
+}
+
+.doc-page {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: #fff;
+}
+
+.doc-viewer-msg {
+  display: grid;
+  gap: 12px;
+  max-width: 360px;
+  margin: 48px auto;
+  padding: 0 16px;
+  text-align: center;
+}
+
+.doc-viewer .spinner,
+.doc-viewer .muted {
+  color: #ccc;
+}
+
+.doc-row .row-sub {
+  white-space: normal;
+}
+
+.doc-viewer .btn:not(.primary) {
+  color: #121816;
+}

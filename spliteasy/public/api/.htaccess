@@ -1,5 +1,5 @@
 Options -Indexes
-# Included by /api/auth.php only; never run directly.
-<Files "on-account-delete.php">
+# Included by other PHP files only; never run directly.
+<FilesMatch "^(on-account-delete|files)\.php$">
   Require all denied
-</Files>
+</FilesMatch>
