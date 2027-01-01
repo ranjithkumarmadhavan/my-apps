@@ -20,9 +20,9 @@ const CONTACTS_PER_GROUP = 100;
 const CONTACT_KINDS = ['driver', 'hotel', 'guide', 'food', 'emergency', 'other'];
 const IDEA_APPS = ['spliteasy', 'site', 'new', 'other'];
 const IDEA_STATUSES = ['new', 'planned', 'done'];
-const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick', 'docs']; // optional trip tools, per group
+const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick', 'docs', 'food']; // optional trip tools, per group
 // Features the system admin can switch off for everyone (mirrors SWITCHES / ACTION_SWITCH in index.php).
-const SWITCHES = ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push', 'later', 'private', 'mybudget', 'duplicate', 'expense_notes', 'categories'];
+const SWITCHES = ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push', 'later', 'private', 'mybudget', 'duplicate', 'expense_notes', 'categories', 'food', 'doc_done', 'swipe'];
 const ACTION_SWITCH = {
   save_my_note: 'expense_notes', save_category: 'categories', delete_category: 'categories',
   save_later: 'later', save_private: 'private', my_budget: 'mybudget',
@@ -30,6 +30,8 @@ const ACTION_SWITCH = {
   save_plan: 'plan', delete_plan: 'plan',
   create_poll: 'polls', vote_poll: 'polls', close_poll: 'polls', delete_poll: 'polls',
   save_doc: 'docs', delete_doc: 'docs', doc_file: 'docs',
+  toggle_doc: 'docs',
+  save_food: 'food', toggle_food: 'food', delete_food: 'food',
   remind: 'remind',
   push_subscribe: 'push', push_test: 'push',
 };
@@ -37,6 +39,7 @@ const CHECKLIST_MAX = 300;
 const PLAN_MAX = 300;
 const POLLS_MAX = 100;
 const DOCS_MAX = 50;
+const FOOD_MAX = 200;
 const PRIVATE_MAX = 1000;
 const CATEGORIES_MAX = 30;
 const EXPENSE_NOTE_MAX = 500;
@@ -118,9 +121,10 @@ const db = {
   notes: [], // { id, groupId, body, pinned, version, by, createdAt, updatedAt, tags: [{ m, by, at, seen }] }
   contacts: [], // { id, groupId, name, kind, phone, phone2, info, version, by, createdAt, updatedAt }
   checklist: [], // { id, groupId, text, kind: pack|todo, assignee, done, doneBy, by, createdAt, updatedAt }
+  food: [], // { id, groupId, dish, place, link, done, doneBy, version, by, createdAt, updatedAt }
   plan: [], // { id, groupId, day, time, title, place, contactId, details, version, by, createdAt, updatedAt }
   polls: [], // { id, groupId, question, options, multi, closed, by, createdAt, votes: [{ m, c }] }
-  docs: [], // { id, groupId, title, kind, from, to, time, planId, private, file, mime, size, version, by, createdAt, updatedAt }
+  docs: [], // { id, groupId, title, kind, from, to, time, planId, private, file, mime, size, done, doneBy, version, by, createdAt, updatedAt }
   files: new Map(), // stored name -> Buffer (the PHP keeps them in a folder outside the website)
   switchesOff: new Set(), // features the system admin switched off for everyone
   pushSubs: [], // { id, userId, endpoint, p256dh, auth, tz, createdAt }
@@ -385,7 +389,7 @@ function spliteasyDeleteUser(user) {
       .sort((a, b) => a.id - b.id)[0];
     if (heir) g.ownerId = heir.userId;
     else {
-      for (const k of ['members', 'expenses', 'later', 'categories', 'privates', 'payments', 'notes', 'contacts', 'checklist', 'plan', 'polls', 'docs', 'activity']) db[k] = db[k].filter((x) => x.groupId !== g.id);
+      for (const k of ['members', 'expenses', 'later', 'categories', 'privates', 'payments', 'notes', 'contacts', 'checklist', 'food', 'plan', 'polls', 'docs', 'activity']) db[k] = db[k].filter((x) => x.groupId !== g.id);
       db.groups = db.groups.filter((x) => x !== g);
     }
   }
@@ -524,6 +528,10 @@ function groupState(group, meId, uid) {
       .filter((c) => c.groupId === gid)
       .sort((a, b) => a.id - b.id)
       .map(({ id, text, kind, assignee, done, doneBy, by }) => ({ id, text, kind, assignee, done, doneBy, by })),
+    food: db.food
+      .filter((f) => f.groupId === gid)
+      .sort((a, b) => a.id - b.id)
+      .map(({ id, dish, place, link, done, doneBy, version, by }) => ({ id, dish, place, link, done, doneBy, version, by })),
     plan: db.plan
       .filter((p) => p.groupId === gid)
       .sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : a.time < b.time ? -1 : a.time > b.time ? 1 : a.id - b.id))
@@ -539,7 +547,10 @@ function groupState(group, meId, uid) {
     docs: db.docs
       .filter((d) => d.groupId === gid && (!d.private || d.by === meId))
       .sort((a, b) => a.id - b.id)
-      .map(({ id, title, kind, from, to, time, planId, private: priv, mime, size, version, by, createdAt }) => ({ id, title, kind, from, to, time, planId, private: priv, mime, size, version, by, createdAt })),
+      .map(({ id, title, kind, from, to, time, planId, private: priv, mime, size, done, doneBy, version, by, createdAt }) => {
+        const ticked = done && switchOn('doc_done'); // switched off: nothing is struck out with no way back
+        return { id, title, kind, from, to, time, planId, private: priv, mime, size, done: ticked, doneBy: ticked ? doneBy : null, version, by, createdAt };
+      }),
     activity: db.activity
       .filter((a) => a.groupId === gid)
       .sort((a, b) => b.id - a.id)
@@ -701,7 +712,7 @@ function pushMorning(force = false) {
       }
       if (!kinds.includes('tickets') || !g.features.includes('docs')) continue;
       const list = db.docs
-        .filter((d) => d.groupId === g.id && d.from && d.from <= day && d.to >= day && (!d.private || d.by === m.id))
+        .filter((d) => d.groupId === g.id && d.from && d.from <= day && d.to >= day && (!d.private || d.by === m.id) && (!d.done || !switchOn('doc_done')))
         .sort((a, b) => (a.time === '') - (b.time === '') || (a.time < b.time ? -1 : a.time > b.time ? 1 : a.id - b.id))
         .slice(0, 6);
       if (!list.length) continue;
@@ -751,6 +762,14 @@ function findRow(table, group, id, gone) {
   const row = db[table].find((x) => x.id === Number(id) && x.groupId === group.id);
   if (!row) fail(gone, 409);
   return row;
+}
+
+/** A web address, or '' when left empty. Nothing but http(s) is accepted. */
+function webLink(v) {
+  const s = typeof v === 'string' ? v.trim() : '';
+  if (s === '') return '';
+  if (s.length > 1000 || !/^https?:\/\/[^\s<>"]+$/i.test(s) || !URL.canParse(s)) fail('Please check the link. Copy it from Google Maps → Share.');
+  return s;
 }
 
 /** A document the caller may see: someone else's private one answers like a deleted one. */
@@ -873,7 +892,7 @@ function spliteasy(body, ctx) {
       const [group] = membership(Number(body.id), uid);
       if (group.ownerId !== uid) fail('Only the person who created the group can delete it', 403);
       for (const d of db.docs.filter((x) => x.groupId === group.id)) db.files.delete(d.file);
-      for (const k of ['members', 'expenses', 'later', 'categories', 'privates', 'payments', 'notes', 'contacts', 'checklist', 'plan', 'polls', 'docs', 'activity']) db[k] = db[k].filter((x) => x.groupId !== group.id);
+      for (const k of ['members', 'expenses', 'later', 'categories', 'privates', 'payments', 'notes', 'contacts', 'checklist', 'food', 'plan', 'polls', 'docs', 'activity']) db[k] = db[k].filter((x) => x.groupId !== group.id);
       db.groups = db.groups.filter((g) => g !== group);
       return { ok: true };
     }
@@ -1349,10 +1368,20 @@ function spliteasy(body, ctx) {
     case 'close_group': {
       const [group, me] = membership(Number(body.id), uid);
       if (body.closed) requireSwitch('close');
+      // Only the shared documents they saw listed and may delete anyway; "Only me" ones are never touched.
+      let gone = [];
+      if (body.closed && body.deleteDocs?.length) {
+        requireSwitch('docs');
+        requireSwitch('doc_done');
+        gone = db.docs.filter((d) => d.groupId === group.id && !d.private && body.deleteDocs.includes(d.id) && (d.by === me || group.ownerId === uid || me === ADMIN_MEMBER));
+        db.docs = db.docs.filter((d) => !gone.includes(d));
+        for (const d of gone) db.files.delete(d.file);
+        if (gone.length) logActivity(group.id, me, { type: 'docs_delete', count: gone.length });
+      }
       group.closedAt = body.closed ? now() : 0;
       logActivity(group.id, me, { type: body.closed ? 'trip_close' : 'trip_reopen' });
       bump(group);
-      return { ok: true };
+      return { ok: true, docsDeleted: gone.length };
     }
 
     case 'save_item': {
@@ -1391,6 +1420,43 @@ function spliteasy(body, ctx) {
       const [group] = membership(Number(body.groupId), uid);
       const item = findRow('checklist', group, body.id, 'This item was already deleted');
       db.checklist = db.checklist.filter((x) => x !== item);
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'save_food': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const dish = cleanText(body.dish, 80);
+      if (!dish) fail('Please write the dish');
+      const place = cleanText(body.place, 100);
+      const link = webLink(body.link);
+      const id = Number(body.id ?? 0);
+      if (id) {
+        const row = findRow('food', group, id, 'This dish was deleted by someone else');
+        if (row.version !== Number(body.version ?? 0)) fail('Someone else just changed this dish. Close it to see their version.', 409);
+        Object.assign(row, { dish, place, link, version: row.version + 1, updatedAt: now() });
+      } else {
+        if (db.food.filter((f) => f.groupId === group.id).length >= FOOD_MAX) fail('The food list is full. Delete some dishes first.');
+        db.food.push({ id: nextId('food'), groupId: group.id, dish, place, link, done: false, doneBy: null, version: 1, by: me, createdAt: now(), updatedAt: now() });
+        logActivity(group.id, me, { type: 'food_add', dish });
+      }
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'toggle_food': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const row = findRow('food', group, body.id, 'This dish was deleted by someone else');
+      Object.assign(row, { done: !!body.done, doneBy: body.done ? me : null, updatedAt: now() });
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'delete_food': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const row = findRow('food', group, body.id, 'This dish was already deleted');
+      db.food = db.food.filter((x) => x !== row);
+      logActivity(group.id, me, { type: 'food_delete', dish: row.dish });
       bump(group);
       return { ok: true };
     }
@@ -1599,7 +1665,7 @@ function spliteasy(body, ctx) {
       } else {
         if (db.docs.filter((d) => d.groupId === group.id).length >= DOCS_MAX) fail(`This group has ${DOCS_MAX} documents already. Delete some old ones first.`);
         const [file, mime, size] = storeDocFile(body.file);
-        db.docs.push({ id: nextId('docs'), groupId: group.id, title, kind, from, to, time, planId, private: priv, file, mime, size, version: 1, by: me, createdAt: now(), updatedAt: now() });
+        db.docs.push({ id: nextId('docs'), groupId: group.id, title, kind, from, to, time, planId, private: priv, file, mime, size, done: false, doneBy: null, version: 1, by: me, createdAt: now(), updatedAt: now() });
         shared = !priv;
       }
       if (shared) logActivity(group.id, me, { type: id ? 'doc_edit' : 'doc_add', title });
@@ -1615,6 +1681,16 @@ function spliteasy(body, ctx) {
       db.files.delete(row.file);
       if (!row.private) logActivity(group.id, me, { type: 'doc_delete', title: row.title });
       bump(group);
+      return { ok: true };
+    }
+
+    case 'toggle_doc': {
+      requireSwitch('doc_done');
+      const [group, me] = membership(Number(body.groupId), uid);
+      const row = findDoc(group, me, body.id, 'This document was deleted by someone else');
+      Object.assign(row, { done: !!body.done, doneBy: body.done ? me : null, updatedAt: now() });
+      if (row.private) bumpQuiet(group);
+      else bump(group);
       return { ok: true };
     }
 
@@ -1888,7 +1964,7 @@ function seed() {
   spliteasy({ action: 'save_contact', groupId, name: 'Ravi (cab)', kind: 'driver', phone: '+91 98450 12345', info: 'Airport pickup at 6 am' }, ctx);
   spliteasy({ action: 'save_contact', groupId, name: 'Palm Lane Villa', kind: 'hotel', phone: '0832 226 1234', phone2: '+91 99000 11223', info: 'Ask for Mr. Dsouza at the front desk' }, ctx);
   // Trip tools on the Goa trip (Meera's flat keeps them off).
-  spliteasy({ action: 'trip_settings', groupId, features: ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick', 'docs'], tripStart: '2026-10-01', tripEnd: '2026-10-06', budget: { total: 10000000, cats: { food: 1500000, fun: 2000000 } }, kittyHolder: me }, ctx);
+  spliteasy({ action: 'trip_settings', groupId, features: ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick', 'docs', 'food'], tripStart: '2026-10-01', tripEnd: '2026-10-06', budget: { total: 10000000, cats: { food: 1500000, fun: 2000000 } }, kittyHolder: me }, ctx);
   for (const m of [me, arun, priya, karthik]) {
     spliteasy({ action: 'save_payment', groupId, kind: 'kitty_in', from: m, to: me, currency: 'INR', amount: 300000, date: '2026-10-02', note: '' }, ctx);
   }
@@ -1903,6 +1979,13 @@ function seed() {
   item('Swimwear', 'pack');
   item('Book the scuba slot', 'todo', priya, true);
   item('Rent two scooters', 'todo', me);
+  const food = (dish, place, link = '', done = false) => {
+    spliteasy({ action: 'save_food', groupId, dish, place, link }, ctx);
+    if (done) spliteasy({ action: 'toggle_food', groupId, id: db.ids.food, done: true }, ctx);
+  };
+  food('Prawn balchão', "Britto's, Baga", 'https://maps.app.goo.gl/example1');
+  food('Bebinca', 'Infantaria, Calangute', '', true);
+  food('Fish thali', 'Ritz Classic, Panjim');
   const plan = (day, time, title, place = '', extra = {}) => spliteasy({ action: 'save_plan', groupId, day, time, title, place, ...extra }, ctx);
   plan('2026-10-01', '06:00', 'Airport pickup', 'Goa International Airport', { contactId: 1 });
   plan('2026-10-01', '14:00', 'Check in at the villa', 'Palm Lane, Anjuna', { contactId: 2, details: 'Keys with Mr. Dsouza' });

@@ -7,7 +7,7 @@ export class ApiError extends Error {
   }
 }
 
-async function post(url, body) {
+async function post(url, body, options) {
   let res;
   try {
     res = await fetch(url, {
@@ -15,6 +15,7 @@ async function post(url, body) {
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
       body: JSON.stringify(body),
+      ...options,
     });
   } catch {
     throw new ApiError("Can't reach the server. Check your connection.", 0);
@@ -36,4 +37,5 @@ const AUTH = '/api/auth.php';
 const API = `${import.meta.env.BASE_URL}api/index.php`;
 
 export const auth = (action, body = {}) => post(AUTH, { action, ...body });
-export const api = (action, body = {}) => post(API, { action, ...body });
+/** `options` go to fetch: { keepalive: true } lets a request finish while the app is being closed. */
+export const api = (action, body = {}, options) => post(API, { action, ...body }, options);

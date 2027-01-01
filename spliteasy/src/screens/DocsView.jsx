@@ -1,5 +1,5 @@
 // Tickets & documents: flight tickets, hotel and cab bookings and the like, shown in the order they're
-// needed (today's on top, past ones struck out) and opened in a full-screen viewer that works offline.
+// needed (today's on top, ticked-off and past ones struck out at the end) and opened in a full-screen viewer that works offline.
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { ADMIN_MEMBER, people } from '../lib/useGroup';
@@ -19,9 +19,10 @@ import {
   toBase64,
   useSavedDocs,
 } from '../lib/docs';
+import { isOn } from '../lib/switches';
 import { ErrorText, Segmented, Sheet, Spinner, formatDate, todayISO, useToast } from '../components/ui.jsx';
 
-const canChange = (state, d) =>
+export const canChange = (state, d) =>
   d.by === state.meId || (!d.private && (state.group.isOwner || state.meId === ADMIN_MEMBER));
 
 function whenText(group, d, today) {
@@ -40,6 +41,7 @@ function whenText(group, d, today) {
 // ---------- list ----------
 
 export default function DocsView({ state, reload, adding, onAddDone }) {
+  const toast = useToast();
   const [editing, setEditing] = useState(null);
   const today = todayISO();
   const docs = state.docs ?? [];
@@ -48,6 +50,14 @@ export default function DocsView({ state, reload, adding, onAddDone }) {
   const { name } = people(state);
   const plan = (id) => state.plan?.find((p) => p.id === id);
   const open = editing || adding;
+  async function toggle(d) {
+    try {
+      await api('toggle_doc', { groupId: state.group.id, id: d.id, done: !d.done });
+      reload();
+    } catch (e) {
+      toast(e.message, 'err');
+    }
+  }
   return (
     <>
       {!docs.length ? (
@@ -74,6 +84,13 @@ export default function DocsView({ state, reload, adding, onAddDone }) {
                 const p = d.planId ? plan(d.planId) : null;
                 return (
                   <li key={d.id} className={`doc-row ${s.id === 'done' ? 'done' : ''}`}>
+                    {/* Past ones are done already, so only ones somebody ticked keep their box there. */}
+                    {isOn('doc_done') && (s.id !== 'done' || d.done) && (
+                      <label className="doc-tick">
+                        <input type="checkbox" checked={!!d.done} onChange={() => toggle(d)} aria-label={`Done with ${d.title}`} />
+                      </label>
+                    )}
+                    {s.id === 'done' && !d.done && s.docs.some((x) => x.done) && <span className="doc-tick" aria-hidden />}
                     <button className="doc-main" onClick={() => openDoc(state.group.id, d)}>
                       <span className="doc-icon" aria-hidden>
                         {docEmoji(d.kind)}
@@ -87,6 +104,7 @@ export default function DocsView({ state, reload, adding, onAddDone }) {
                         <span className="row-sub doc-meta">
                           {d.mime === 'application/pdf' ? 'PDF' : 'Photo'} · {formatSize(d.size)}
                           {d.private ? ' · 🔒 Only me' : d.by !== state.meId ? ` · from ${name(d.by)}` : ''}
+                          {d.done && d.doneBy ? ` · ticked by ${d.doneBy === state.meId ? 'you' : name(d.doneBy)}` : ''}
                           {saved.has(d.id) && <span className="saved"> · ✓ On this phone</span>}
                         </span>
                       </span>
@@ -103,7 +121,7 @@ export default function DocsView({ state, reload, adding, onAddDone }) {
           </section>
         ))
       )}
-      {docs.length > 0 && <p className="muted small docs-foot">Tap one to open it. Past ones are struck out but still open.</p>}
+      {docs.length > 0 && <p className="muted small docs-foot">Tap one to open it. {isOn('doc_done') ? 'Tick it when you’re done with it: ticked and past ones move to the end, but still open.' : 'Past ones are struck out but still open.'}</p>}
       {open && <DocSheet state={state} doc={editing} reload={reload} onClose={() => (setEditing(null), onAddDone())} />}
     </>
   );

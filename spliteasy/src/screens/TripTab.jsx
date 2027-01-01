@@ -1,5 +1,6 @@
-// "Trip" tab: day plan, tickets & docs, checklist and polls, each shown only when the group has turned it on.
+// "Trip" tab: day plan, tickets & docs, must-try food, checklist and polls, each shown only when the group has turned it on.
 import { useState } from 'react';
+import SwipeRow from '../components/SwipeRow.jsx';
 import { api } from '../lib/api';
 import { navigate } from '../lib/router';
 import { people } from '../lib/useGroup';
@@ -7,11 +8,16 @@ import { telHref } from '../lib/phone';
 import { ADMIN_MEMBER } from '../lib/useGroup';
 import { TOOLS, TRIP_TAB_TOOLS, addDays, hasTool, mapsLink, tripDay } from '../lib/trip';
 import { Avatar, ErrorText, Segmented, Sheet, formatDate, todayISO, useToast } from '../components/ui.jsx';
+import { deleteItemSoon, useNotDeleted } from '../lib/undoDelete';
+import { isOn } from '../lib/switches';
+import FoodView from './FoodView.jsx';
 import DocsView, { PlanDocChips } from './DocsView.jsx';
 
 export const tripViews = (state) => TRIP_TAB_TOOLS.filter((t) => hasTool(state, t));
 
-export default function TripTab({ state, view, reload, adding, onAddDone }) {
+export default function TripTab({ state: live, view, reload, adding, onAddDone }) {
+  const checklist = useNotDeleted(live.checklist);
+  const state = checklist === live.checklist ? live : { ...live, checklist };
   const views = tripViews(state);
   const current = views.includes(view) ? view : views[0];
   if (!current) {
@@ -20,13 +26,14 @@ export default function TripTab({ state, view, reload, adding, onAddDone }) {
         <span className="empty-emoji" aria-hidden>
           🧳
         </span>
-        <p>Turn on the day plan, tickets & docs, checklist or polls in Trip tools (⋯ at the top).</p>
+        <p>Turn on the day plan, tickets & docs, must-try food, checklist or polls in Trip tools (⋯ at the top).</p>
       </div>
     );
   }
   const counts = {
     plan: state.plan?.length ? ` · ${state.plan.length}` : '',
     docs: state.docs?.length ? ` · ${state.docs.length}` : '',
+    food: state.food?.length ? ` · ${state.food.filter((f) => f.done).length}/${state.food.length}` : '',
     checklist: state.checklist?.length ? ` · ${state.checklist.filter((c) => c.done).length}/${state.checklist.length}` : '',
     polls: state.polls?.some((p) => !p.closed) ? ` · ${state.polls.filter((p) => !p.closed).length}` : '',
   };
@@ -39,23 +46,25 @@ export default function TripTab({ state, view, reload, adding, onAddDone }) {
             label="Trip section"
             value={current}
             onChange={(v) => navigate(`/g/${state.group.id}?tab=trip&view=${v}`, { replace: true })}
-            options={views.map((v) => ({ value: v, label: `${tool(v).emoji} ${SHORT[v]}${views.length > 3 ? '' : counts[v]}` }))}
+            options={views.map((v) => ({ value: v, label: `${views.length > 4 ? '' : `${tool(v).emoji} `}${SHORT[v]}${views.length > 3 ? '' : counts[v]}` }))}
           />
         </div>
       )}
       {current === 'plan' && <PlanView state={state} reload={reload} adding={adding} onAddDone={onAddDone} />}
       {current === 'docs' && <DocsView state={state} reload={reload} adding={adding} onAddDone={onAddDone} />}
+      {current === 'food' && <FoodView state={state} reload={reload} adding={adding} onAddDone={onAddDone} />}
       {current === 'checklist' && <ChecklistView state={state} reload={reload} adding={adding} onAddDone={onAddDone} />}
       {current === 'polls' && <PollsView state={state} reload={reload} adding={adding} onAddDone={onAddDone} />}
     </>
   );
 }
 
-const SHORT = { plan: 'Plan', docs: 'Docs', checklist: 'Checklist', polls: 'Polls' };
+const SHORT = { plan: 'Plan', docs: 'Docs', food: 'Food', checklist: 'Checklist', polls: 'Polls' };
 
 export const tripFabLabel = (state, view) => {
   const current = tripViews(state).includes(view) ? view : tripViews(state)[0];
   if (current === 'docs') return 'Add ticket';
+  if (current === 'food') return 'Add dish';
   return current === 'checklist' ? 'Add item' : current === 'polls' ? 'New poll' : current === 'plan' ? 'Add to plan' : null;
 };
 
@@ -263,6 +272,7 @@ function ChecklistView({ state, reload, adding, onAddDone }) {
   const me = state.meId;
   const items = state.checklist.filter((c) => who === 'all' || c.assignee === me);
   const done = state.checklist.filter((c) => c.done).length;
+  const remove = (c) => deleteItemSoon(gid, c, { toast, reload });
   const toggle = (c) => run(toast, () => api('toggle_item', { groupId: gid, id: c.id, done: !c.done }), reload);
 
   const section = (kind, title) => {
@@ -273,7 +283,7 @@ function ChecklistView({ state, reload, adding, onAddDone }) {
         <h3 className="sub-head">{title}</h3>
         <ul className="list check-list">
           {list.map((c) => (
-            <li key={c.id} className={c.done ? 'done' : ''}>
+            <SwipeRow key={c.id} className={c.done ? 'done' : ''} enabled={isOn('swipe')} onDelete={() => remove(c)}>
               <label className="check-item">
                 <input type="checkbox" checked={c.done} onChange={() => toggle(c)} />
                 <span className="row-main">
@@ -290,7 +300,7 @@ function ChecklistView({ state, reload, adding, onAddDone }) {
               <button className="icon-btn small-icon" aria-label={`Edit ${c.text}`} onClick={() => setEditing(c)}>
                 ✎
               </button>
-            </li>
+            </SwipeRow>
           ))}
         </ul>
       </section>
@@ -325,6 +335,7 @@ function ChecklistView({ state, reload, adding, onAddDone }) {
       )}
       {section('pack', '🎒 To pack')}
       {section('todo', '📝 To do')}
+      {items.length > 0 && isOn('swipe') && <p className="muted small swipe-hint">Swipe an item left to delete it.</p>}
       {!items.length && (
         <p className="muted center">
           {state.checklist.length ? 'Nothing assigned to you.' : 'Add what to pack and what needs doing. Anyone in the group can tick things off.'}
@@ -421,7 +432,7 @@ function ItemSheet({ state, item, reload, onClose }) {
             {item ? 'Save' : 'Add'}
           </button>
           {item && (
-            <button type="button" className="btn danger" disabled={busy} onClick={() => go(() => api('delete_item', { groupId: state.group.id, id: item.id }), 'Deleted')}>
+            <button type="button" className="btn danger" disabled={busy} onClick={() => (deleteItemSoon(state.group.id, item, { toast, reload }), onClose())}>
               Delete
             </button>
           )}

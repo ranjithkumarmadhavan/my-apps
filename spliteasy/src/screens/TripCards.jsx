@@ -43,7 +43,7 @@ export function ToolsHint({ state, onOpen }) {
       </span>
       <div>
         <strong>Trip tools</strong>
-        <p className="muted small">Budget, shared kitty, day plan, tickets, checklist and polls. Turn on only what you need, even mid-trip.</p>
+        <p className="muted small">Budget, shared kitty, day plan, tickets, must-try food, checklist and polls. Turn on only what you need, even mid-trip.</p>
         <button className="btn small primary" onClick={onOpen}>
           See trip tools
         </button>

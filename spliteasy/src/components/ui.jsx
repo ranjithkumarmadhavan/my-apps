@@ -113,10 +113,14 @@ export const useToast = () => useContext(ToastContext);
 export function ToastProvider({ children }) {
   const [toast, setToast] = useState(null);
   const timer = useRef();
-  const show = useCallback((text, kind = 'ok') => {
+  // `action` adds a button: { label, onClick, ms (how long it stays) }. Returns a function that closes this toast.
+  const show = useCallback((text, kind = 'ok', action = null) => {
     clearTimeout(timer.current);
-    setToast({ text, kind, key: Date.now() });
-    timer.current = setTimeout(() => setToast(null), 3200);
+    const mine = { text, kind, action, key: `${Date.now()}-${Math.random()}` };
+    const close = () => setToast((t) => (t === mine ? null : t));
+    setToast(mine);
+    timer.current = setTimeout(close, action?.ms ?? 3200);
+    return close;
   }, []);
   return (
     <ToastContext.Provider value={show}>
@@ -124,7 +128,17 @@ export function ToastProvider({ children }) {
       <div className="toast-zone" aria-live="polite">
         {toast && (
           <div key={toast.key} className={`toast ${toast.kind}`}>
-            {toast.text}
+            <span>{toast.text}</span>
+            {toast.action && (
+              <button
+                onClick={() => {
+                  toast.action.onClick();
+                  setToast(null);
+                }}
+              >
+                {toast.action.label}
+              </button>
+            )}
           </div>
         )}
       </div>

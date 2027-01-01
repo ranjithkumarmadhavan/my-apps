@@ -10,11 +10,12 @@ export const TOOLS = [
   { id: 'kitty', emoji: '👛', label: 'Shared kitty', blurb: 'Everyone puts cash in one pot; pay for things from it' },
   { id: 'plan', emoji: '🗓️', label: 'Day plan', blurb: 'Day-by-day schedule with places, maps and contacts' },
   { id: 'docs', emoji: '🎫', label: 'Tickets & docs', blurb: "Flight tickets, hotel and cab bookings: today's on top, and they open offline" },
+  { id: 'food', emoji: '🍜', label: 'Must-try food', blurb: 'Dishes not to miss and where to eat them, ticked off as you go' },
   { id: 'checklist', emoji: '✅', label: 'Checklist', blurb: "Packing list and to-dos, with who's doing what" },
   { id: 'polls', emoji: '📊', label: 'Polls', blurb: 'Quick votes: where to eat, what to do next' },
   { id: 'quick', emoji: '⚡', label: 'Quick add', blurb: 'One-tap buttons for things you buy again and again' },
 ];
-export const TRIP_TAB_TOOLS = ['plan', 'docs', 'checklist', 'polls'];
+export const TRIP_TAB_TOOLS = ['plan', 'docs', 'food', 'checklist', 'polls'];
 
 export const hasTool = (state, id) => !!state.group.features?.includes(id) && isOn(id);
 

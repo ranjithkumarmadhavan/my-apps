@@ -19,8 +19,9 @@ export const DOCS_MAX = 50;
 export const PDF_MAX = 10 * 1024 * 1024;
 const PHOTO_SIDE = 2000; // sharp enough for QR codes and barcodes, small enough for slow mobile data
 
-/** 'today' | 'upcoming' | 'trip' (no dates: the whole trip) | 'done' (its dates have passed). */
+/** 'today' | 'upcoming' | 'trip' (no dates: the whole trip) | 'done' (ticked off, or its dates have passed). */
 export function docWhen(doc, today) {
+  if (doc.done) return 'done';
   if (!doc.from) return 'trip';
   if (doc.to < today) return 'done';
   if (doc.from > today) return 'upcoming';
@@ -34,7 +35,7 @@ export function docSections(docs, today) {
   const when = (a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : (a.time || '99') < (b.time || '99') ? -1 : (a.time || '99') > (b.time || '99') ? 1 : a.id - b.id);
   by.today.sort((a, b) => ((a.time || '99') < (b.time || '99') ? -1 : (a.time || '99') > (b.time || '99') ? 1 : a.id - b.id));
   by.upcoming.sort(when);
-  by.done.sort((a, b) => -when(a, b));
+  by.done.sort((a, b) => -when({ ...a, from: a.from ?? '' }, { ...b, from: b.from ?? '' }));
   return [
     { id: 'today', title: 'Today', docs: by.today },
     { id: 'upcoming', title: 'Coming up', docs: by.upcoming },
@@ -43,7 +44,7 @@ export function docSections(docs, today) {
   ].filter((s) => s.docs.length);
 }
 
-export const docsForDay = (docs, day) => docs.filter((d) => d.from && d.from <= day && d.to >= day);
+export const docsForDay = (docs, day) => docs.filter((d) => !d.done && d.from && d.from <= day && d.to >= day);
 
 export function formatSize(bytes) {
   return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;

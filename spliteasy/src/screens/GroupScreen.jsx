@@ -26,18 +26,18 @@ import TripTab, { tripFabLabel, tripViews } from './TripTab.jsx';
 import { BudgetCard, BudgetStrip, ClosedBanner, KittyCard, QuickStrip, SyncCards, ToolsHint, TripToolsSheet } from './TripCards.jsx';
 import { LaterCard, LaterNote, MyBudgetCard, MyBudgetStrip } from './MoneyCards.jsx';
 import SummarySheet from '../components/SummarySheet.jsx';
-import { DocViewerHost, TodayDocsStrip } from './DocsView.jsx';
+import { DocViewerHost, TodayDocsStrip, canChange } from './DocsView.jsx';
 import { syncDocCopies } from '../lib/docs';
 import { rememberGroup } from './AddShortcut.jsx';
 import { discardTemp } from '../lib/outbox';
 import { isOn, useSwitches } from '../lib/switches';
-import { TOOLS, laterItems, reminderText, whatsappShare } from '../lib/trip';
+import { TOOLS, hasTool, laterItems, reminderText, whatsappShare } from '../lib/trip';
 import { GROUP_EMOJIS } from './NewGroupScreen.jsx';
 
 const TABS = [
   { value: 'expenses', label: 'Expenses' },
   { value: 'balances', label: 'Balances' },
-  { value: 'trip', label: 'Trip' }, // only when the day plan, docs, checklist or polls are on
+  { value: 'trip', label: 'Trip' }, // only when the day plan, docs, food, checklist or polls are on
   { value: 'insights', label: 'Insights' },
   { value: 'notes', label: 'Notes' },
   { value: 'people', label: 'People' },
@@ -48,6 +48,7 @@ export default function GroupScreen({ id, tab, noteId, view, user }) {
   const { state, error, offline, syncedAt, queue, reload } = useGroup(id);
   const on = useSwitches();
   const [settings, setSettings] = useState(false);
+  const [closing, setClosing] = useState(false);
   const [tools, setTools] = useState(false);
   const [cats, setCats] = useState(false);
   const [summary, setSummary] = useState(false);
@@ -225,10 +226,14 @@ export default function GroupScreen({ id, tab, noteId, view, user }) {
           state={state}
           reload={reload}
           onClose={() => setSettings(false)}
+          onCloseTrip={() => (setSettings(false), setClosing(true))}
           onCategories={() => (setSettings(false), setCats(true))}
           onTools={() => (setSettings(false), setTools(true))}
           onSummary={() => (setSettings(false), setSummary(true))}
         />
+      )}
+      {closing && (
+        <CloseTripSheet state={state} reload={reload} onClose={() => setClosing(false)} onSummary={() => (setClosing(false), setSummary(true))} />
       )}
       {cats && <CategorySheet state={state} reload={reload} onClose={() => setCats(false)} />}
       {tools && <TripToolsSheet state={state} reload={reload} onClose={() => setTools(false)} />}
@@ -842,6 +847,12 @@ export function describeActivity(a, name, obj) {
       return `${who} changed “${a.title}” in tickets & docs`;
     case 'doc_delete':
       return `${who} deleted “${a.title}” from tickets & docs`;
+    case 'docs_delete':
+      return `${who} deleted ${a.count} shared ${a.count === 1 ? 'ticket' : 'tickets'} while closing the trip`;
+    case 'food_add':
+      return `${who} added “${a.dish}” to must-try food`;
+    case 'food_delete':
+      return `${who} removed “${a.dish}” from must-try food`;
     case 'plan_add':
       return `${who} added “${a.title}” to the plan`;
     case 'plan_edit':
@@ -900,7 +911,73 @@ function ActivityTab({ state }) {
 
 // ---------- settings ----------
 
-function SettingsSheet({ state, reload, onClose, onCategories, onTools, onSummary }) {
+/** Closing a trip: what's still open, and whether to keep or delete the shared tickets. */
+function CloseTripSheet({ state, reload, onClose, onSummary }) {
+  const toast = useToast();
+  const [drop, setDrop] = useState(false);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const { group } = state;
+  const unsettled = Object.values(balances(state.expenses, state.payments)).some((net) => Object.values(net).some(Boolean));
+  const owed = laterItems(state).length;
+  const shared = hasTool(state, 'docs') && isOn('doc_done') ? (state.docs ?? []).filter((d) => !d.private) : [];
+  const docs = shared.filter((d) => canChange(state, d));
+  const n = (count) => `${count} shared ${count === 1 ? 'ticket' : 'tickets'}`;
+
+  async function close(e) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const res = await api('close_group', { id: group.id, closed: true, deleteDocs: drop ? docs.map((d) => d.id) : [] });
+      toast(res.docsDeleted ? `Trip closed, ${n(res.docsDeleted)} deleted` : 'Trip closed');
+      reload();
+      if (isOn('summary')) onSummary();
+      else onClose();
+    } catch (err) {
+      setError(err.message);
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Sheet title="Close this trip?" onClose={onClose}>
+      <form className="stack" onSubmit={close}>
+        <p>It moves to “Closed trips”. Everything stays readable, and you can reopen it any time.</p>
+        {owed > 0 && <p className="note warn">⏳ {owed === 1 ? 'Something is' : `${owed} things are`} still in Pay later.</p>}
+        {unsettled && <p className="note warn">⚖️ Some balances are not settled yet.</p>}
+        {docs.length > 0 && (
+          <fieldset className="field close-docs">
+            <legend>🎫 {n(docs.length)}</legend>
+            <label>
+              <input type="radio" name="docs" checked={!drop} onChange={() => setDrop(false)} />
+              <span>Keep {docs.length === 1 ? 'it' : 'them'}</span>
+            </label>
+            <label>
+              <input type="radio" name="docs" checked={drop} onChange={() => setDrop(true)} />
+              <span>Delete {docs.length === 1 ? 'it' : 'them'} for everyone</span>
+            </label>
+            <small className="muted">
+              {drop && <strong className="neg">Deleted tickets can't be brought back, even if you reopen the trip. </strong>}
+              “Only me” tickets are always kept.
+              {shared.length > docs.length && ` ${shared.length - docs.length} added by others will stay: only they or the group's creator can delete those.`}
+            </small>
+          </fieldset>
+        )}
+        <ErrorText error={error} />
+        <div className="form-actions">
+          <button className={`btn ${drop ? 'danger' : 'primary'}`} disabled={busy}>
+            {drop ? 'Close and delete' : '🏁 Close trip'}
+          </button>
+          <button type="button" className="btn" disabled={busy} onClick={onClose}>
+            Cancel
+          </button>
+        </div>
+      </form>
+    </Sheet>
+  );
+}
+
+function SettingsSheet({ state, reload, onClose, onCategories, onTools, onSummary, onCloseTrip }) {
   const toast = useToast();
   const { group } = state;
   const [name, setName] = useState(group.name);
@@ -944,26 +1021,6 @@ function SettingsSheet({ state, reload, onClose, onCategories, onTools, onSummar
       await api('mute_group', { groupId: group.id, muted: !group.muted });
       toast(group.muted ? 'Notifications for this group are back on' : "Muted. You won't get notifications from this group.");
       reload();
-    } catch (err) {
-      setError(err.message);
-    }
-  }
-
-  async function closeTrip() {
-    const unsettled = Object.values(balances(state.expenses, state.payments)).some((net) => Object.values(net).some(Boolean));
-    const owed = laterItems(state).length;
-    const msg = owed
-      ? `${owed === 1 ? 'Something is' : `${owed} things are`} still in Pay later. Close the trip anyway? It moves to "Closed trips" and can be reopened any time.`
-      : unsettled
-      ? 'Some balances are not settled yet. Close the trip anyway? It moves to "Closed trips" and can be reopened any time.'
-      : 'Close this trip? It moves to "Closed trips" and can be reopened any time.';
-    if (!window.confirm(msg)) return;
-    try {
-      await api('close_group', { id: group.id, closed: true });
-      toast('Trip closed');
-      reload();
-      if (isOn('summary')) onSummary();
-      else onClose();
     } catch (err) {
       setError(err.message);
     }
@@ -1051,7 +1108,7 @@ function SettingsSheet({ state, reload, onClose, onCategories, onTools, onSummar
           </button>
         )}
         {!group.closedAt && isOn('close') && (
-          <button className="btn" onClick={closeTrip}>
+          <button className="btn" onClick={onCloseTrip}>
             🏁 Close trip
           </button>
         )}

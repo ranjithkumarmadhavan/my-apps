@@ -1154,6 +1154,27 @@ button.list-row:hover {
   animation: up 0.2s ease;
 }
 
+.toast {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.toast button {
+  pointer-events: auto;
+  min-height: 44px;
+  margin: -10px -16px -10px 0;
+  padding: 0 16px;
+  border: 0;
+  border-left: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 800;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .toast.err {
   background: var(--neg);
   color: #fff;
@@ -1506,6 +1527,10 @@ button.chip.on {
 /* ---------- group tabs: six don't fit a phone, so the bar scrolls ---------- */
 .tabs-wrap .segmented button {
   flex: 1 0 auto;
+}
+
+.sub-switch .segmented button {
+  flex-shrink: 0;
 }
 
 .sub-switch {
@@ -2468,6 +2493,10 @@ a.chip:hover {
   accent-color: var(--brand);
 }
 
+.check-item .row-sub {
+  white-space: normal;
+}
+
 .check-item .row-title {
   white-space: normal;
 }
@@ -2482,6 +2511,75 @@ a.chip:hover {
   height: 36px;
   margin-right: 6px;
   color: var(--muted);
+}
+
+/* swipe left to delete */
+.check-list > li.swipe-row {
+  position: relative;
+  display: block;
+  overflow: hidden;
+}
+
+.can-swipe {
+  touch-action: pan-y;
+}
+
+.swipe-top {
+  position: relative;
+  display: flex;
+  align-items: center;
+  background: var(--surface);
+  transition: transform 0.16s ease;
+}
+
+.swipe-top.moving {
+  transition: none;
+}
+
+.swipe-under {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-right: 20px;
+  background: var(--neg);
+  color: var(--surface);
+  font-weight: 700;
+}
+
+.swipe-hint {
+  display: none;
+  margin: 12px 4px 0;
+}
+
+@media (pointer: coarse) {
+  .swipe-hint {
+    display: block;
+  }
+}
+
+.food-map.chip {
+  flex: none;
+  margin-right: 4px;
+  padding: 7px 12px;
+  color: inherit;
+  text-decoration: none;
+}
+
+.close-docs label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  cursor: pointer;
+}
+
+.close-docs input {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  accent-color: var(--brand);
 }
 
 /* polls */
@@ -2638,6 +2736,22 @@ a.chip:hover {
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+
+.doc-tick {
+  flex: none;
+  display: grid;
+  place-items: center;
+  align-self: stretch;
+  width: 44px;
+  margin-right: -14px;
+  cursor: pointer;
+}
+
+.doc-tick input {
+  width: 22px;
+  height: 22px;
+  accent-color: var(--brand);
 }
 
 .doc-icon {

@@ -26,10 +26,10 @@ const CONTACTS_PER_GROUP = 100;
 const CONTACT_KINDS = ['driver', 'hotel', 'guide', 'food', 'emergency', 'other'];
 const IDEA_APPS = ['spliteasy', 'site', 'new', 'other'];
 const IDEA_STATUSES = ['new', 'planned', 'done'];
-const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick', 'docs']; // optional trip tools, per group
+const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick', 'docs', 'food']; // optional trip tools, per group
 // Features the system admin can switch off for everyone (Dashboard → Features). The trip tools above, plus these.
 // Switching one off hides it and refuses its actions; nothing is deleted, and each group's own choice comes back.
-const SWITCHES = ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push', 'later', 'private', 'mybudget', 'duplicate', 'expense_notes', 'categories'];
+const SWITCHES = ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push', 'later', 'private', 'mybudget', 'duplicate', 'expense_notes', 'categories', 'food', 'doc_done', 'swipe'];
 const ACTION_SWITCH = [
     'save_my_note' => 'expense_notes', 'save_category' => 'categories', 'delete_category' => 'categories',
     'save_later' => 'later', 'save_private' => 'private', 'my_budget' => 'mybudget',
@@ -37,6 +37,8 @@ const ACTION_SWITCH = [
     'save_plan' => 'plan', 'delete_plan' => 'plan',
     'create_poll' => 'polls', 'vote_poll' => 'polls', 'close_poll' => 'polls', 'delete_poll' => 'polls',
     'save_doc' => 'docs', 'delete_doc' => 'docs', 'doc_file' => 'docs',
+    'toggle_doc' => 'docs',
+    'save_food' => 'food', 'toggle_food' => 'food', 'delete_food' => 'food',
     'remind' => 'remind',
     'push_subscribe' => 'push', 'push_test' => 'push',
 ];
@@ -44,6 +46,7 @@ const CHECKLIST_MAX = 300;
 const PLAN_MAX = 300;
 const POLLS_MAX = 100;
 const DOCS_MAX = 50;
+const FOOD_MAX = 200;
 const PRIVATE_MAX = 1000; // "only me" expenses per person per group
 const CATEGORIES_MAX = 30; // a group's own categories, on top of CATEGORIES
 const EXPENSE_NOTE_MAX = 500;
@@ -376,6 +379,23 @@ const SPLITEASY_SCHEMA = [
         FOREIGN KEY (expense_id) REFERENCES se_expenses(id) ON DELETE CASCADE,
         FOREIGN KEY (member_id) REFERENCES se_members(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
+    // must-try food, and ticking off tickets & docs (2027-01)
+    'CREATE TABLE IF NOT EXISTS se_food (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        group_id INT UNSIGNED NOT NULL,
+        dish VARCHAR(80) NOT NULL,
+        place VARCHAR(100) NOT NULL DEFAULT \'\',
+        link VARCHAR(1000) NOT NULL DEFAULT \'\',
+        done TINYINT(1) NOT NULL DEFAULT 0,
+        done_by INT UNSIGNED NULL,
+        version INT UNSIGNED NOT NULL DEFAULT 1,
+        created_by INT UNSIGNED NOT NULL,
+        created_at INT NOT NULL,
+        updated_at INT NOT NULL,
+        INDEX (group_id),
+        FOREIGN KEY (group_id) REFERENCES se_groups(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
+    'ALTER TABLE se_docs ADD COLUMN done TINYINT(1) NOT NULL DEFAULT 0, ADD COLUMN done_by INT UNSIGNED NULL',
 ];
 
 $in = input();
@@ -731,6 +751,19 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
         'by' => (int) $c['created_by'],
     ], $st->fetchAll());
 
+    $st = $db->prepare('SELECT * FROM se_food WHERE group_id = ? ORDER BY id');
+    $st->execute([$gid]);
+    $food = array_map(fn ($f) => [
+        'id' => (int) $f['id'],
+        'dish' => $f['dish'],
+        'place' => $f['place'],
+        'link' => $f['link'],
+        'done' => (bool) $f['done'],
+        'doneBy' => $f['done_by'] === null ? null : (int) $f['done_by'],
+        'version' => (int) $f['version'],
+        'by' => (int) $f['created_by'],
+    ], $st->fetchAll());
+
     $st = $db->prepare('SELECT * FROM se_plan WHERE group_id = ? ORDER BY day, time, id');
     $st->execute([$gid]);
     $plan = array_map(fn ($p) => [
@@ -812,6 +845,7 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
         'notes' => $notes,
         'contacts' => $contacts,
         'checklist' => $checklist,
+        'food' => $food,
         'plan' => $plan,
         'polls' => array_values($polls),
         'docs' => $docs,
@@ -955,8 +989,18 @@ function find_row(PDO $db, string $table, array $group, $id, string $gone): arra
     return $row;
 }
 
+/** A web address (from Google Maps → Share, say), or '' when left empty. Nothing but http(s) is accepted. */
+function web_link($value): string
+{
+    $s = trim(is_string($value) ? $value : '');
+    if ($s === '') return '';
+    if (strlen($s) > 1000 || !preg_match('~^https?://[^\s<>"]+$~i', $s) || !parse_url($s, PHP_URL_HOST)) fail('Please check the link. Copy it from Google Maps → Share.');
+    return $s;
+}
+
 function doc_view(array $d): array
 {
+    $done = (int) $d['done'] && switch_on('doc_done'); // switched off: nothing is struck out with no way back
     return [
         'id' => (int) $d['id'],
         'title' => $d['title'],
@@ -968,6 +1012,8 @@ function doc_view(array $d): array
         'private' => (bool) $d['private'],
         'mime' => $d['mime'],
         'size' => (int) $d['size'],
+        'done' => $done,
+        'doneBy' => $done && $d['done_by'] !== null ? (int) $d['done_by'] : null,
         'version' => (int) $d['version'],
         'by' => (int) $d['created_by'],
         'createdAt' => (int) $d['created_at'],
@@ -1738,11 +1784,29 @@ switch ($action) {
         [$group, $me] = membership($db, (int) ($in['id'] ?? 0), $uid, true);
         $closed = !empty($in['closed']);
         if ($closed) require_switch('close');
+        // Shared documents the person closing the trip chose to delete: only the ones they saw listed, and only
+        // those they may delete anyway. "Only me" documents are never touched, not even their own.
+        $files = [];
+        if ($closed && !empty($in['deleteDocs'])) {
+            require_switch('docs');
+            require_switch('doc_done');
+            $ids = array_map('intval', array_filter((array) $in['deleteDocs'], 'is_int'));
+            $st = $db->prepare('SELECT * FROM se_docs WHERE group_id = ? AND private = 0');
+            $st->execute([$group['id']]);
+            foreach ($st->fetchAll() as $d) {
+                if (!in_array((int) $d['id'], $ids, true)) continue;
+                if ((int) $d['created_by'] !== $me && (int) $group['owner_id'] !== $uid && $me !== ADMIN_MEMBER) continue;
+                $db->prepare('DELETE FROM se_docs WHERE id = ?')->execute([$d['id']]);
+                $files[] = $d['file'];
+            }
+            if ($files) log_activity($db, (int) $group['id'], $me, ['type' => 'docs_delete', 'count' => count($files)]);
+        }
         $db->prepare('UPDATE se_groups SET closed_at = ? WHERE id = ?')->execute([$closed ? time() : 0, $group['id']]);
         log_activity($db, (int) $group['id'], $me, ['type' => $closed ? 'trip_close' : 'trip_reopen']);
         bump($db, (int) $group['id']);
         $db->commit();
-        reply(['ok' => true]);
+        foreach ($files as $f) se_remove_file((int) $group['id'], $f);
+        reply(['ok' => true, 'docsDeleted' => count($files)]);
 
     case 'save_item':
         $db->beginTransaction();
@@ -1787,6 +1851,51 @@ switch ($action) {
         [$group] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
         $item = find_row($db, 'se_checklist', $group, $in['id'] ?? 0, 'This item was already deleted');
         $db->prepare('DELETE FROM se_checklist WHERE id = ?')->execute([$item['id']]);
+        bump($db, (int) $group['id']);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'save_food':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $gid = (int) $group['id'];
+        $dish = clean_text($in['dish'] ?? '', 80);
+        if ($dish === '') fail('Please write the dish');
+        $place = clean_text($in['place'] ?? '', 100);
+        $link = web_link($in['link'] ?? '');
+        $id = (int) ($in['id'] ?? 0);
+        if ($id) {
+            $row = find_row($db, 'se_food', $group, $id, 'This dish was deleted by someone else');
+            if ((int) $row['version'] !== (int) ($in['version'] ?? 0)) fail('Someone else just changed this dish. Close it to see their version.', 409);
+            $db->prepare('UPDATE se_food SET dish = ?, place = ?, link = ?, version = version + 1, updated_at = ? WHERE id = ?')->execute([$dish, $place, $link, time(), $id]);
+        } else {
+            $st = $db->prepare('SELECT COUNT(*) FROM se_food WHERE group_id = ?');
+            $st->execute([$gid]);
+            if ((int) $st->fetchColumn() >= FOOD_MAX) fail('The food list is full. Delete some dishes first.');
+            $db->prepare('INSERT INTO se_food (group_id, dish, place, link, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+                ->execute([$gid, $dish, $place, $link, $me, time(), time()]);
+            log_activity($db, $gid, $me, ['type' => 'food_add', 'dish' => $dish]);
+        }
+        bump($db, $gid);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'toggle_food':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $row = find_row($db, 'se_food', $group, $in['id'] ?? 0, 'This dish was deleted by someone else');
+        $done = !empty($in['done']);
+        $db->prepare('UPDATE se_food SET done = ?, done_by = ?, updated_at = ? WHERE id = ?')->execute([$done ? 1 : 0, $done ? $me : null, time(), $row['id']]);
+        bump($db, (int) $group['id']);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'delete_food':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $row = find_row($db, 'se_food', $group, $in['id'] ?? 0, 'This dish was already deleted');
+        $db->prepare('DELETE FROM se_food WHERE id = ?')->execute([$row['id']]);
+        log_activity($db, (int) $group['id'], $me, ['type' => 'food_delete', 'dish' => $row['dish']]);
         bump($db, (int) $group['id']);
         $db->commit();
         reply(['ok' => true]);
@@ -1956,6 +2065,18 @@ switch ($action) {
         bump($db, (int) $group['id']);
         $db->commit();
         se_remove_file((int) $group['id'], $row['file']);
+        reply(['ok' => true]);
+
+    case 'toggle_doc':
+        require_switch('doc_done');
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $row = find_doc($db, $group, $me, $in['id'] ?? 0, 'This document was deleted by someone else');
+        $done = !empty($in['done']); // anyone who can see it can tick it, like the checklist
+        $db->prepare('UPDATE se_docs SET done = ?, done_by = ?, updated_at = ? WHERE id = ?')->execute([$done ? 1 : 0, $done ? $me : null, time(), $row['id']]);
+        if ((int) $row['private']) bump_quiet($db, (int) $group['id']);
+        else bump($db, (int) $group['id']);
+        $db->commit();
         reply(['ok' => true]);
 
     case 'doc_file':

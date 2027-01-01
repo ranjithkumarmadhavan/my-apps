@@ -262,6 +262,7 @@ function push_morning(PDO $db): void
     $groups = $db->prepare("SELECT m.id AS member, g.id, g.name, g.emoji FROM se_members m JOIN se_groups g ON g.id = m.group_id
         WHERE m.user_id = ? AND m.removed = 0 AND m.muted = 0 AND g.closed_at = 0 AND FIND_IN_SET('docs', g.features)");
     $docs = $db->prepare("SELECT title, time, day_from FROM se_docs WHERE group_id = ? AND day_from <= ? AND day_to >= ? AND (private = 0 OR created_by = ?)
+        AND (done = 0 OR EXISTS (SELECT 1 FROM se_switches_off WHERE name = 'doc_done'))
         ORDER BY time = '', time, id LIMIT 6");
     foreach ($users as $u) {
         $uid = (int) $u['user_id'];
