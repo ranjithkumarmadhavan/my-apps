@@ -304,11 +304,6 @@ function ExpenseForm({ state, reload, existing: live, copied, copyPriv, template
     }
   }
 
-  function duplicate() {
-    if ((shared !== sharedWas || myNote !== myNoteWas) && !window.confirm("Your changes here aren't saved. Duplicate the expense as it was before them?")) return;
-    navigate(`${back}/expense/new?${priv ? `copyPrivate=${priv.id}` : `copy=${existing.id}`}`, { replace: true });
-  }
-
   async function savePrivate() {
     setBusy(true);
     try {
@@ -662,11 +657,6 @@ function ExpenseForm({ state, reload, existing: live, copied, copyPriv, template
               </button>
             )}
           </div>
-          {(existing || priv) && !group.closedAt && isOn('duplicate') && (
-            <button type="button" className="btn" disabled={busy} onClick={duplicate}>
-              📋 Duplicate
-            </button>
-          )}
           {existing && (
             <p className="muted small">
               Added by {people(state).name(existing.createdBy)}

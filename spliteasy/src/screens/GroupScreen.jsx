@@ -247,9 +247,24 @@ export default function GroupScreen({ id, tab, noteId, view, user }) {
 
 const NONE = [];
 
+/** Two overlapping squares beside an expense: opens the form filled in from it, saved as a new one. */
+function CopyButton({ href, desc }) {
+  return (
+    <a className="copy-btn" aria-label={`Duplicate ${desc}`} title="Duplicate" {...linkProps(href)}>
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" strokeLinecap="round" aria-hidden>
+        <rect x="9" y="9" width="11.5" height="11.5" rx="2.5" />
+        <path d="M15 5.5V5a1.5 1.5 0 0 0-1.5-1.5H5A1.5 1.5 0 0 0 3.5 5v8.5A1.5 1.5 0 0 0 5 15h.5" />
+      </svg>
+    </a>
+  );
+}
+
 function ExpensesTab({ state, reload }) {
   const { name, obj } = people(state);
   const me = state.meId;
+  const copying = isOn('duplicate') && !state.group.closedAt;
+  const row = copying ? 'copy-row' : undefined;
+  const newFrom = (query) => `/g/${state.group.id}/expense/new?${query}`;
   const priv = isOn('private') ? (state.mine?.expenses ?? NONE) : NONE;
   const feed = useMemo(() => {
     const items = [
@@ -288,12 +303,14 @@ function ExpensesTab({ state, reload }) {
       <ul className="list">
         {month.items.map((it) =>
           it.kind === 'm' ? (
-            <li key={`m${it.e.id}`}>
+            <li key={`m${it.e.id}`} className={row}>
               <PrivateRow e={it.e} emoji={categoryOf(state, it.e.category).emoji} groupId={state.group.id} />
+              {copying && <CopyButton href={newFrom(`copyPrivate=${it.e.id}`)} desc={it.e.desc} />}
             </li>
           ) : it.kind === 'e' ? (
-            <li key={`e${it.e.id}`}>
+            <li key={`e${it.e.id}`} className={row}>
               <ExpenseRow e={it.e} emoji={categoryOf(state, it.e.category).emoji} myNote={state.mine?.notes?.[it.e.id]} me={me} name={name} groupId={state.group.id} />
+              {copying && <CopyButton href={newFrom(`copy=${it.e.id}`)} desc={it.e.desc} />}
             </li>
           ) : (
             <li key={`p${it.p.id}`}>

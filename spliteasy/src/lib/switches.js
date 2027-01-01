@@ -15,7 +15,7 @@ export const SWITCHES = [
   { id: 'later', emoji: '⏳', label: 'Pay later', group: 'Adding expenses', blurb: 'Part paid now, with the rest still to pay' },
   { id: 'private', emoji: '🔒', label: 'Private expenses', group: 'Adding expenses', blurb: '"Only me" expenses nobody else can see' },
   { id: 'mybudget', emoji: '🙋', label: 'Personal budget', group: 'Adding expenses', blurb: "Each person's own private limit for a trip" },
-  { id: 'duplicate', emoji: '📋', label: 'Duplicate an expense', group: 'Adding expenses', blurb: 'Button on an expense you already added' },
+  { id: 'duplicate', emoji: '📋', label: 'Duplicate an expense', group: 'Adding expenses', blurb: 'Copy icon beside each expense in the list' },
   { id: 'expense_notes', emoji: '📝', label: 'Notes on expenses', group: 'Adding expenses', blurb: 'One for the group, and a private one only you see' },
   { id: 'categories', emoji: '🏷️', label: 'Own categories', group: 'Adding expenses', blurb: "Adding, renaming and deleting a group's own categories" },
   { id: 'split_last', emoji: '↺', label: 'Split like last time', group: 'Adding expenses', blurb: 'Button on the expense form' },

@@ -570,6 +570,34 @@ button.list-row:hover {
   background: var(--surface-2);
 }
 
+.copy-row {
+  display: flex;
+}
+
+.copy-row > .list-row {
+  flex: 1;
+  min-width: 0;
+  padding-right: 4px;
+}
+
+.copy-btn {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  color: var(--muted);
+}
+
+.copy-btn:hover,
+.copy-btn:focus-visible {
+  color: var(--brand);
+  background: var(--surface-2);
+}
+
+.copy-row:has(> .private-row) {
+  background: var(--surface-2);
+}
+
 .row-main {
   flex: 1;
   min-width: 0;
@@ -2210,7 +2238,7 @@ button.chip.on {
   cursor: pointer;
 }
 
-.chev {
+.person-btn .chev {
   color: var(--muted);
   font-size: 0.8rem;
 }
