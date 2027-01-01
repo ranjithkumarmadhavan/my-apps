@@ -23,13 +23,14 @@ import NotesTab, { PinnedStrip } from './NotesTab.jsx';
 import InsightsTab from './InsightsTab.jsx';
 import TripTab, { tripFabLabel, tripViews } from './TripTab.jsx';
 import { BudgetCard, BudgetStrip, ClosedBanner, KittyCard, QuickStrip, SyncCards, ToolsHint, TripToolsSheet } from './TripCards.jsx';
+import { LaterCard, LaterNote, MyBudgetCard, MyBudgetStrip } from './MoneyCards.jsx';
 import SummarySheet from '../components/SummarySheet.jsx';
 import { DocViewerHost, TodayDocsStrip } from './DocsView.jsx';
 import { syncDocCopies } from '../lib/docs';
 import { rememberGroup } from './AddShortcut.jsx';
 import { discardTemp } from '../lib/outbox';
 import { isOn, useSwitches } from '../lib/switches';
-import { TOOLS, reminderText, whatsappShare } from '../lib/trip';
+import { TOOLS, laterItems, reminderText, whatsappShare } from '../lib/trip';
 import { GROUP_EMOJIS } from './NewGroupScreen.jsx';
 
 const TABS = [
@@ -175,15 +176,19 @@ export default function GroupScreen({ id, tab, noteId, view, user }) {
         {tab === 'expenses' && !adminView && <ToolsHint state={state} onOpen={() => setTools(true)} />}
         {tab === 'expenses' && <TodayDocsStrip state={state} />}
         {tab === 'expenses' && <BudgetStrip state={state} />}
+        {tab === 'expenses' && <MyBudgetStrip state={state} />}
+        {tab === 'expenses' && <LaterCard state={state} reload={reload} />}
         {tab === 'expenses' && <QuickStrip state={state} />}
         {tab === 'expenses' && <PinnedStrip state={state} />}
         {tab === 'expenses' && <ExpensesTab state={state} reload={reload} />}
         {tab === 'balances' && <KittyCard state={state} reload={reload} onSetup={() => setTools(true)} />}
+        {tab === 'balances' && <LaterNote state={state} />}
         {tab === 'balances' && <BalancesTab state={state} />}
         {tab === 'trip' && <TripTab state={state} view={view} reload={reload} adding={addingTrip} onAddDone={() => setAddingTrip(false)} />}
         {tab === 'insights' && (
           <div className="insights-top">
             <BudgetCard state={state} onEdit={() => setTools(true)} />
+            <MyBudgetCard state={state} reload={reload} />
             {state.expenses.length > 0 && on('summary') && (
               <button className="btn share-summary" onClick={() => setSummary(true)}>
                 🖼️ Share trip summary
@@ -231,12 +236,16 @@ export default function GroupScreen({ id, tab, noteId, view, user }) {
 
 // ---------- expenses ----------
 
+const NONE = [];
+
 function ExpensesTab({ state, reload }) {
   const { name, obj } = people(state);
   const me = state.meId;
+  const priv = isOn('private') ? (state.mine?.expenses ?? NONE) : NONE;
   const feed = useMemo(() => {
     const items = [
       ...state.expenses.map((e) => ({ kind: 'e', date: e.date, at: e.createdAt, e })),
+      ...priv.map((e) => ({ kind: 'm', date: e.date, at: e.createdAt, e })),
       ...state.payments.map((p) => ({ kind: 'p', date: p.date, at: p.createdAt, p })),
     ];
     items.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.at - a.at));
@@ -247,7 +256,7 @@ function ExpensesTab({ state, reload }) {
       months.at(-1).items.push(it);
     }
     return months;
-  }, [state.expenses, state.payments]);
+  }, [state.expenses, state.payments, priv]);
 
   if (!feed.length) {
     return (
@@ -269,7 +278,11 @@ function ExpensesTab({ state, reload }) {
       <h3 className="month-head">{formatDate(`${month.key}-01`, { month: 'long', year: 'numeric' })}</h3>
       <ul className="list">
         {month.items.map((it) =>
-          it.kind === 'e' ? (
+          it.kind === 'm' ? (
+            <li key={`m${it.e.id}`}>
+              <PrivateRow e={it.e} groupId={state.group.id} />
+            </li>
+          ) : it.kind === 'e' ? (
             <li key={`e${it.e.id}`}>
               <ExpenseRow e={it.e} me={me} name={name} groupId={state.group.id} />
             </li>
@@ -290,6 +303,25 @@ function DateBox({ iso }) {
       <span>{formatDate(iso, { month: 'short' })}</span>
       <strong>{Number(iso.slice(8))}</strong>
     </span>
+  );
+}
+
+/** An "only me" expense: shown in the list to nobody but its owner. */
+function PrivateRow({ e, groupId }) {
+  return (
+    <a className="list-row private-row" {...linkProps(`/g/${groupId}/private/${e.id}`)}>
+      <DateBox iso={e.date} />
+      <span className="cat-icon" aria-hidden>
+        {categoryEmoji(e.category)}
+      </span>
+      <span className="row-main">
+        <span className="row-title">{e.desc}</span>
+        <span className="row-sub">{e.pending ? '⏳ Waiting to sync · ' : ''}🔒 Only you can see this</span>
+      </span>
+      <span className="row-end">
+        <Money amount={e.amount} currency={e.currency} tone="plain" />
+      </span>
+    </a>
   );
 }
 
@@ -764,7 +796,11 @@ export function describeActivity(a, name, obj) {
     case 'account_deleted':
       return `${a.name} deleted their SplitEasy account and is now listed by name only`;
     case 'expense_add':
-      return `${who} added “${a.desc}” (${money})`;
+      return `${who} added “${a.desc}” (${money}${a.rest ? `, ${formatMoney(a.rest, a.currency)} to pay later` : ''})`;
+    case 'later_edit':
+      return `${who} changed “${a.desc}” in Pay later (full price ${money})`;
+    case 'later_delete':
+      return `${who} marked “${a.desc}” as nothing more to pay (${money} was left)`;
     case 'expense_edit':
       return `${who} edited “${a.desc}” (${money})`;
     case 'expense_delete':
@@ -902,7 +938,10 @@ function SettingsSheet({ state, reload, onClose, onTools, onSummary }) {
 
   async function closeTrip() {
     const unsettled = Object.values(balances(state.expenses, state.payments)).some((net) => Object.values(net).some(Boolean));
-    const msg = unsettled
+    const owed = laterItems(state).length;
+    const msg = owed
+      ? `${owed === 1 ? 'Something is' : `${owed} things are`} still in Pay later. Close the trip anyway? It moves to "Closed trips" and can be reopened any time.`
+      : unsettled
       ? 'Some balances are not settled yet. Close the trip anyway? It moves to "Closed trips" and can be reopened any time.'
       : 'Close this trip? It moves to "Closed trips" and can be reopened any time.';
     if (!window.confirm(msg)) return;

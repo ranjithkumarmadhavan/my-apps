@@ -10,7 +10,9 @@ import { allocate } from './money';
 import { cacheGet, cacheSet } from './offlineCache';
 
 const KEY = 'outbox';
-const QUEUEABLE = ['save_expense', 'delete_expense', 'save_payment'];
+const QUEUEABLE = ['save_expense', 'delete_expense', 'save_payment', 'save_private', 'delete_private'];
+const isDelete = (action) => action.startsWith('delete_');
+const isPrivate = (action) => action.endsWith('_private'); // their ids are counted separately from shared expenses
 
 let items = []; // { cid, groupId, action, body, base?, status: 'pending'|'conflict'|'failed', error?, at }
 let loadedFor = undefined;
@@ -51,13 +53,13 @@ const transient = (e) => e.status === 0 || e.status >= 500 || e.status === 401;
 export async function send(action, body) {
   if (!QUEUEABLE.includes(action)) return api(action, body);
   const b = { ...body };
-  if (!b.id && action !== 'delete_expense') b.clientId ??= newClientId();
+  if (!b.id && !isDelete(action)) b.clientId ??= newClientId();
 
   // Changing something that's still waiting in the queue: change the queued copy instead.
   if (b.id < 0) {
     const queued = items.find((x) => x.tempId === b.id);
     if (queued) {
-      if (action === 'delete_expense') items = items.filter((x) => x !== queued);
+      if (isDelete(action)) items = items.filter((x) => x !== queued);
       else queued.body = { ...b, id: undefined, version: undefined, clientId: queued.body.clientId };
       save();
       emit();
@@ -85,7 +87,7 @@ let tempSeq = -1;
 function enqueue(action, body) {
   // Several offline edits of one expense collapse into one, checked against the version first seen.
   if (body.id > 0) {
-    const prev = items.find((x) => x.status === 'pending' && x.body.id === body.id && x.groupId === body.groupId);
+    const prev = items.find((x) => x.status === 'pending' && x.body.id === body.id && x.groupId === body.groupId && isPrivate(x.action) === isPrivate(action));
     if (prev) {
       prev.action = action;
       prev.body = { ...body, version: prev.body.version };
@@ -189,10 +191,17 @@ export function applyOutbox(state, queue) {
   if (!state || !queue.length) return state;
   let expenses = [...state.expenses];
   let payments = [...state.payments];
+  let later = [...(state.later ?? [])];
+  let mine = state.mine?.expenses ?? [];
   for (const it of queue) {
     if (it.status === 'failed') continue;
     const b = it.body;
-    if (it.action === 'delete_expense') {
+    if (it.action === 'delete_private') mine = mine.filter((e) => e.id !== b.id);
+    else if (it.action === 'save_private') {
+      const old = b.id ? mine.find((e) => e.id === b.id) : null;
+      const e = { ...old, id: b.id || it.tempId, desc: b.desc, currency: b.currency, amount: b.amount, date: b.date, category: b.category ?? '', createdAt: old?.createdAt ?? Math.floor(it.at / 1000), pending: true };
+      mine = old ? mine.map((x) => (x === old ? e : x)) : [e, ...mine];
+    } else if (it.action === 'delete_expense') {
       if (it.status === 'pending') expenses = expenses.filter((e) => e.id !== b.id);
     } else if (it.action === 'save_payment') {
       payments.unshift({
@@ -216,6 +225,10 @@ export function applyOutbox(state, queue) {
         continue;
       }
       const old = b.id ? expenses.find((e) => e.id === b.id) : null;
+      const laterId = old?.laterId ?? b.laterId ?? (b.later ? it.tempId ?? -1e6 - b.id : null);
+      if (b.later && !old?.laterId) {
+        later.push({ id: laterId, title: b.desc, currency: b.currency, total: b.later.total, due: b.later.due || null, version: 0, by: state.meId, pending: true });
+      }
       const e = {
         ...(old ?? { seq: state.group.seq, version: 0, createdBy: state.meId, createdAt: Math.floor(it.at / 1000) }),
         id: b.id || it.tempId,
@@ -226,6 +239,8 @@ export function applyOutbox(state, queue) {
         category: b.category ?? '',
         splitType: b.splitType,
         kitty: !!b.kitty,
+        inBudget: b.inBudget !== false,
+        laterId,
         payers: b.payers,
         shares,
         updatedBy: state.meId,
@@ -236,7 +251,7 @@ export function applyOutbox(state, queue) {
     }
   }
   const byDate = (a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.createdAt - a.createdAt);
-  return { ...state, expenses: expenses.sort(byDate), payments: payments.sort(byDate) };
+  return { ...state, expenses: expenses.sort(byDate), payments: payments.sort(byDate), later, mine: { budget: 0, ...state.mine, expenses: mine } };
 }
 
 // Try again whenever the connection comes back.

@@ -125,6 +125,9 @@ function SignedIn({ user, setUser, path, query }) {
   if ((p = match('/g/:id/expense/:eid', path))) {
     return <ExpenseScreen groupId={Number(p.id)} expenseId={Number(p.eid)} user={user} />;
   }
+  if ((p = match('/g/:id/private/:pid', path))) {
+    return <ExpenseScreen groupId={Number(p.id)} privateId={Number(p.pid)} user={user} />;
+  }
   if (match('/add', path)) return <AddShortcut user={user} />;
   if ((p = match('/g/:id/pay', path))) return <PaymentScreen groupId={Number(p.id)} query={query} user={user} />;
   return <GroupsScreen user={user} />;

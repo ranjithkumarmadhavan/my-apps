@@ -22,8 +22,9 @@ const IDEA_APPS = ['spliteasy', 'site', 'new', 'other'];
 const IDEA_STATUSES = ['new', 'planned', 'done'];
 const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick', 'docs']; // optional trip tools, per group
 // Features the system admin can switch off for everyone (mirrors SWITCHES / ACTION_SWITCH in index.php).
-const SWITCHES = ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push'];
+const SWITCHES = ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push', 'later', 'private', 'mybudget'];
 const ACTION_SWITCH = {
+  save_later: 'later', save_private: 'private', my_budget: 'mybudget',
   save_item: 'checklist', toggle_item: 'checklist', delete_item: 'checklist',
   save_plan: 'plan', delete_plan: 'plan',
   create_poll: 'polls', vote_poll: 'polls', close_poll: 'polls', delete_poll: 'polls',
@@ -35,6 +36,7 @@ const CHECKLIST_MAX = 300;
 const PLAN_MAX = 300;
 const POLLS_MAX = 100;
 const DOCS_MAX = 50;
+const PRIVATE_MAX = 1000;
 const DOC_BYTES = 10485760; // 10 MB per file
 const DOC_KINDS = ['flight', 'stay', 'cab', 'train', 'entry', 'other'];
 const PUSH_KINDS = ['money', 'tags', 'remind', 'tickets', 'polls', 'items'];
@@ -105,6 +107,8 @@ const db = {
   groups: [], // { id, name, emoji, currency, rates, inviteToken, ownerId, version, seq, updatedAt }
   members: [], // { id, groupId, userId, name, upi, removed }
   expenses: [], // { id, groupId, desc, currency, amount, date, category, splitType, seq, version, payers, shares, createdBy, updatedBy, createdAt, updatedAt, deleted }
+  later: [], // { id, groupId, title, currency, total, due, version, by }
+  privates: [], // { id, groupId, by, desc, currency, amount, date, category, clientId, createdAt }: only `by` ever sees them
   payments: [], // { id, groupId, from, to, currency, amount, date, note, createdBy, createdAt, deleted }
   notes: [], // { id, groupId, body, pinned, version, by, createdAt, updatedAt, tags: [{ m, by, at, seen }] }
   contacts: [], // { id, groupId, name, kind, phone, phone2, info, version, by, createdAt, updatedAt }
@@ -368,18 +372,19 @@ function spliteasyDeleteUser(user) {
   const mine = new Set(db.members.filter((m) => m.userId === user.id).map((m) => m.id));
   for (const d of db.docs.filter((x) => x.private && mine.has(x.by))) db.files.delete(d.file);
   db.docs = db.docs.filter((x) => !(x.private && mine.has(x.by)));
+  db.privates = db.privates.filter((x) => !mine.has(x.by));
   for (const g of db.groups.filter((x) => x.ownerId === user.id)) {
     const heir = db.members
       .filter((m) => m.groupId === g.id && m.userId !== null && m.userId !== user.id && !m.removed)
       .sort((a, b) => a.id - b.id)[0];
     if (heir) g.ownerId = heir.userId;
     else {
-      for (const k of ['members', 'expenses', 'payments', 'notes', 'contacts', 'checklist', 'plan', 'polls', 'docs', 'activity']) db[k] = db[k].filter((x) => x.groupId !== g.id);
+      for (const k of ['members', 'expenses', 'later', 'privates', 'payments', 'notes', 'contacts', 'checklist', 'plan', 'polls', 'docs', 'activity']) db[k] = db[k].filter((x) => x.groupId !== g.id);
       db.groups = db.groups.filter((x) => x !== g);
     }
   }
   for (const m of db.members.filter((x) => x.userId === user.id)) {
-    Object.assign(m, { userId: null, name: user.name, upi: null });
+    Object.assign(m, { userId: null, name: user.name, upi: null, myBudget: 0 });
     logActivity(m.groupId, m.id, { type: 'account_deleted', name: user.name });
     bump(db.groups.find((g) => g.id === m.groupId));
   }
@@ -400,6 +405,14 @@ function bump(group) {
   group.version += 1;
   group.updatedAt = now();
 }
+
+const bumpQuiet = (group) => (group.version += 1);
+function laterTotal(value, paid) {
+  if (!Number.isInteger(value) || value > MAX_AMOUNT) fail('Please enter the full price');
+  if (value <= paid) fail("The full price must be more than what's already paid");
+  return value;
+}
+const laterPaid = (id) => db.expenses.filter((e) => e.laterId === id && !e.deleted).reduce((s, e) => s + e.amount, 0);
 
 function logActivity(gid, by, data) {
   db.activity.push({ id: nextId('activity'), groupId: gid, by, at: now(), ...data });
@@ -470,6 +483,17 @@ function groupState(group, meId, uid) {
         payers: [...e.payers].sort((a, b) => a.m - b.m),
         shares: [...e.shares].sort((a, b) => a.m - b.m),
       })),
+    later: db.later
+      .filter((l) => l.groupId === gid)
+      .sort((a, b) => (a.due === null) - (b.due === null) || (a.due < b.due ? -1 : a.due > b.due ? 1 : a.id - b.id))
+      .map(({ groupId, ...l }) => l),
+    mine: {
+      budget: db.members.find((m) => m.id === meId)?.myBudget ?? 0,
+      expenses: db.privates
+        .filter((p) => p.groupId === gid && p.by === meId)
+        .sort(byDateDesc)
+        .map(({ groupId, by, clientId, ...p }) => p),
+    },
     payments: db.payments
       .filter((p) => p.groupId === gid && !p.deleted)
       .sort(byDateDesc)
@@ -643,7 +667,8 @@ function pushMorning(force = false) {
   const lastSub = new Map();
   for (const s of db.pushSubs) lastSub.set(s.userId, s);
   for (const [uid, s] of lastSub) {
-    if (!pushKinds(uid).includes('tickets')) continue;
+    const kinds = pushKinds(uid);
+    if (!kinds.includes('tickets') && !kinds.includes('money')) continue;
     const tz = s.tz || 'Asia/Kolkata';
     const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' }).formatToParts(new Date()).map((p) => [p.type, p.value]));
     const hour = Number(parts.hour);
@@ -654,7 +679,13 @@ function pushMorning(force = false) {
     db.pushPrefs.set(uid, { ...prefs, morningSent: day });
     for (const m of db.members.filter((x) => x.userId === uid && !x.removed && !x.muted)) {
       const g = db.groups.find((x) => x.id === m.groupId);
-      if (!g || g.closedAt || !g.features.includes('docs')) continue;
+      if (!g || g.closedAt) continue;
+      for (const l of kinds.includes('money') && switchOn('later') ? db.later.filter((x) => x.groupId === g.id && x.due === day) : []) {
+        const left = l.total - laterPaid(l.id);
+        if (left <= 0 || !db.expenses.some((e) => e.laterId === l.id && !e.deleted && e.shares.some((x) => x.m === m.id && x.a > 0))) continue;
+        pushQueue([uid], 'money', { title: `⏳ Due today · ${`${g.emoji} ${g.name}`.trim()}`, body: `${l.title}: ${money(left, l.currency)} left to pay`, url: `/spliteasy/g/${g.id}`, tag: `later-${l.id}-${day}` });
+      }
+      if (!kinds.includes('tickets') || !g.features.includes('docs')) continue;
       const list = db.docs
         .filter((d) => d.groupId === g.id && d.from && d.from <= day && d.to >= day && (!d.private || d.by === m.id))
         .sort((a, b) => (a.time === '') - (b.time === '') || (a.time < b.time ? -1 : a.time > b.time ? 1 : a.id - b.id))
@@ -828,7 +859,7 @@ function spliteasy(body, ctx) {
       const [group] = membership(Number(body.id), uid);
       if (group.ownerId !== uid) fail('Only the person who created the group can delete it', 403);
       for (const d of db.docs.filter((x) => x.groupId === group.id)) db.files.delete(d.file);
-      for (const k of ['members', 'expenses', 'payments', 'notes', 'contacts', 'checklist', 'plan', 'polls', 'docs', 'activity']) db[k] = db[k].filter((x) => x.groupId !== group.id);
+      for (const k of ['members', 'expenses', 'later', 'privates', 'payments', 'notes', 'contacts', 'checklist', 'plan', 'polls', 'docs', 'activity']) db[k] = db[k].filter((x) => x.groupId !== group.id);
       db.groups = db.groups.filter((g) => g !== group);
       return { ok: true };
     }
@@ -932,7 +963,23 @@ function spliteasy(body, ctx) {
       }
 
       const t = now();
-      const fields = { desc, currency, amount, date, category, splitType: type, kitty, payers, shares, updatedBy: me, updatedAt: t };
+      const inBudget = 'inBudget' in body ? !!body.inBudget : (existing?.inBudget ?? true);
+      // Part paid now, the rest later: a new pay-later item, or a payment towards one.
+      const wanted = existing ? existing.laterId : (body.laterId ?? null);
+      const laterRow = wanted === null ? null : db.later.find((l) => l.id === Number(wanted) && l.groupId === gid);
+      if (laterRow && !existing) requireSwitch('later');
+      if (laterRow && laterRow.currency !== currency) fail(`This is part of a pay-later item kept in ${laterRow.currency}`);
+      let laterId = laterRow?.id ?? null;
+      let rest = 0;
+      if (!laterRow && body.later && typeof body.later === 'object') {
+        requireSwitch('later');
+        const full = laterTotal(body.later.total, amount);
+        const due = optionalDate(body.later.due);
+        laterId = nextId('later');
+        db.later.push({ id: laterId, groupId: gid, title: desc, currency, total: full, due, version: 1, by: me });
+        rest = full - amount;
+      }
+      const fields = { desc, currency, amount, date, category, splitType: type, kitty, inBudget, laterId, payers, shares, updatedBy: me, updatedAt: t };
       let eid;
       if (existing) {
         Object.assign(existing, fields, { version: existing.version + 1 });
@@ -942,7 +989,7 @@ function spliteasy(body, ctx) {
         db.expenses.push({ id: eid, groupId: gid, seq, version: 1, clientId: cid, createdBy: me, createdAt: t, deleted: false, ...fields });
         group.seq += 1;
       }
-      logActivity(gid, me, { type: existing ? 'expense_edit' : 'expense_add', desc, currency, amount });
+      logActivity(gid, me, { type: existing ? 'expense_edit' : 'expense_add', desc, currency, amount, ...(rest ? { rest } : {}) });
       bump(group);
       if (!existing) {
         const paid = Object.fromEntries(payers.map((p) => [p.m, p.a]));
@@ -964,8 +1011,82 @@ function spliteasy(body, ctx) {
       if (!e) fail('This expense was already deleted', 409);
       if (e.version !== Number(body.version ?? 0)) fail('Someone else just changed this expense. Reload to see their changes.', 409);
       Object.assign(e, { deleted: true, updatedBy: me, updatedAt: now() });
+      // The last payment towards a pay-later item takes the item with it.
+      if (e.laterId !== null && !db.expenses.some((x) => x.laterId === e.laterId && !x.deleted)) db.later = db.later.filter((l) => l.id !== e.laterId);
       logActivity(group.id, me, { type: 'expense_delete', desc: e.desc, currency: e.currency, amount: e.amount });
       bump(group);
+      return { ok: true };
+    }
+
+    case 'save_later': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const row = findRow('later', group, body.id, 'This was already removed from Pay later');
+      if (row.version !== Number(body.version ?? 0)) fail('Someone else just changed this. Close it to see their version.', 409);
+      const title = cleanText(body.title, 80);
+      if (!title) fail('Please add a name');
+      const total = laterTotal(body.total, laterPaid(row.id));
+      const due = optionalDate(body.due);
+      Object.assign(row, { title, total, due, version: row.version + 1 });
+      logActivity(group.id, me, { type: 'later_edit', desc: title, currency: row.currency, amount: total });
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'delete_later': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const row = findRow('later', group, body.id, 'This was already removed from Pay later');
+      const rest = Math.max(0, row.total - laterPaid(row.id));
+      for (const e of db.expenses) if (e.laterId === row.id) e.laterId = null;
+      db.later = db.later.filter((l) => l !== row);
+      logActivity(group.id, me, { type: 'later_delete', desc: row.title, currency: row.currency, amount: rest });
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'save_private': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      if (me === ADMIN_MEMBER) fail('Only members can keep private expenses here', 403);
+      const fields = {
+        desc: cleanText(body.desc, 80),
+        currency: cleanCurrency(body.currency),
+        amount: validAmount(body.amount),
+        date: validDate(body.date),
+        category: CATEGORIES.includes(body.category) ? body.category : '',
+      };
+      if (!fields.desc) fail('Please add a description');
+      if (!fields.currency) fail('Unknown currency');
+      let id = Number(body.id ?? 0);
+      if (id) {
+        const row = db.privates.find((p) => p.id === id && p.groupId === group.id && p.by === me);
+        if (!row) fail('This expense no longer exists', 404);
+        Object.assign(row, fields);
+      } else {
+        const cid = clientId(body.clientId);
+        const saved = cid && db.privates.find((p) => p.groupId === group.id && p.by === me && p.clientId === cid);
+        if (saved) return { privateId: saved.id };
+        if (db.privates.filter((p) => p.by === me).length >= PRIVATE_MAX) fail('You have too many private expenses here. Delete some old ones first.');
+        id = nextId('privates');
+        db.privates.push({ id, groupId: group.id, by: me, clientId: cid, createdAt: now(), ...fields });
+      }
+      bumpQuiet(group);
+      return { privateId: id };
+    }
+
+    case 'delete_private': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const row = db.privates.find((p) => p.id === Number(body.id) && p.groupId === group.id && p.by === me);
+      if (!row) fail('This expense was already deleted', 404);
+      db.privates = db.privates.filter((p) => p !== row);
+      bumpQuiet(group);
+      return { ok: true };
+    }
+
+    case 'my_budget': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      if (me === ADMIN_MEMBER) fail('Only members can set a personal budget here', 403);
+      if (!Number.isInteger(body.amount) || body.amount < 0 || body.amount > MAX_AMOUNT) fail('Please check the budget');
+      db.members.find((m) => m.id === me).myBudget = body.amount;
+      bumpQuiet(group);
       return { ok: true };
     }
 
@@ -1128,7 +1249,10 @@ function spliteasy(body, ctx) {
           if (!Number.isInteger(v) || v < 0 || v > MAX_AMOUNT) fail('Please check the category budgets');
           if (v > 0) cats[c] = v;
         }
-        budget = { total, cats };
+        // Categories left out of the budget (older app versions don't send the list: keep it).
+        const wantSkip = 'skip' in b ? b.skip : group.budget.skip;
+        const skip = CATEGORIES.filter((c) => (Array.isArray(wantSkip) ? wantSkip : []).includes(c));
+        budget = { total, cats, ...(skip.length ? { skip } : {}) };
         if (JSON.stringify(budget) !== JSON.stringify(group.budget)) requireSwitch('budget');
       }
       const holder = group.kittyHolder;

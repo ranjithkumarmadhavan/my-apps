@@ -265,7 +265,8 @@ function push_morning(PDO $db): void
         ORDER BY time = '', time, id LIMIT 6");
     foreach ($users as $u) {
         $uid = (int) $u['user_id'];
-        if (!in_array('tickets', push_kinds($db, $uid), true)) continue;
+        $kinds = push_kinds($db, $uid);
+        if (!array_intersect(['tickets', 'money'], $kinds)) continue;
         try {
             $now = new DateTime('now', new DateTimeZone($u['tz'] ?: 'Asia/Kolkata'));
         } catch (Throwable $e) {
@@ -276,7 +277,9 @@ function push_morning(PDO $db): void
         if ($hour < 8 || $hour >= 12) continue;
         $sent->execute([$uid]);
         if ($sent->fetchColumn() === $day) continue;
-        $mark->execute([$uid, implode(',', push_kinds($db, $uid)), $day]);
+        $mark->execute([$uid, implode(',', $kinds), $day]);
+        if (in_array('money', $kinds, true)) push_later_due($db, $uid, $day);
+        if (!in_array('tickets', $kinds, true)) continue;
         $groups->execute([$uid]);
         foreach ($groups->fetchAll() as $g) {
             $docs->execute([$g['id'], $day, $day, $g['member']]);
@@ -290,6 +293,35 @@ function push_morning(PDO $db): void
                 'tag' => "docs-{$g['id']}-$day",
             ]);
         }
+    }
+}
+
+/** "Due today" for what's left on pay-later items this person shares in. */
+function push_later_due(PDO $db, int $uid, string $day): void
+{
+    try {
+        $st = $db->prepare("SELECT l.id, l.title, l.currency, l.total, g.id AS gid, g.name, g.emoji,
+                (SELECT COALESCE(SUM(e.amount), 0) FROM se_expenses e WHERE e.later_id = l.id AND e.deleted = 0) AS paid
+            FROM se_later l JOIN se_groups g ON g.id = l.group_id JOIN se_members m ON m.group_id = g.id
+            WHERE m.user_id = ? AND m.removed = 0 AND m.muted = 0 AND g.closed_at = 0 AND l.due = ?
+                AND NOT EXISTS (SELECT 1 FROM se_switches_off WHERE name = 'later')
+                AND EXISTS (SELECT 1 FROM se_expense_shares s JOIN se_expenses x ON x.id = s.expense_id
+                    WHERE x.later_id = l.id AND x.deleted = 0 AND s.member_id = m.id AND s.amount > 0)
+            ORDER BY l.id LIMIT 20");
+        $st->execute([$uid, $day]);
+        $rows = $st->fetchAll();
+    } catch (Throwable $e) {
+        return; // tables not made yet (cron before the first request)
+    }
+    foreach ($rows as $l) {
+        $left = (int) $l['total'] - (int) $l['paid'];
+        if ($left <= 0) continue;
+        push_queue($db, [$uid], 'money', [
+            'title' => '⏳ Due today · ' . trim($l['emoji'] . ' ' . $l['name']),
+            'body' => "{$l['title']}: " . push_money($left, $l['currency']) . ' left to pay',
+            'url' => "/spliteasy/g/{$l['gid']}",
+            'tag' => "later-{$l['id']}-$day",
+        ]);
     }
 }
 

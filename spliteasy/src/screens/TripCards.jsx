@@ -68,6 +68,7 @@ export function TripToolsSheet({ state, reload, onClose }) {
     Object.fromEntries(Object.entries(group.budget?.cats ?? {}).map(([c, v]) => [c, toMajorString(v, cur)])),
   );
   const [showCats, setShowCats] = useState(Object.keys(group.budget?.cats ?? {}).length > 0);
+  const [skip, setSkip] = useState(new Set(group.budget?.skip ?? []));
   const [holder, setHolder] = useState(group.kittyHolder ?? state.meId ?? active[0]?.id);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -87,7 +88,7 @@ export function TripToolsSheet({ state, reload, onClose }) {
       const t = minor(total);
       const c = Object.fromEntries(Object.entries(cats).map(([k, v]) => [k, minor(v)]));
       if (t === null || Object.values(c).some((v) => v === null)) return setError('Please check the budget amounts');
-      body.budget = { total: t, cats: c };
+      body.budget = { total: t, cats: c, skip: [...skip] };
     }
     if (features.has('kitty') && holder !== group.kittyHolder && holder) {
       const k = kittyStatus(state);
@@ -166,7 +167,29 @@ export function TripToolsSheet({ state, reload, onClose }) {
                 + Limits per category (optional)
               </button>
             )}
-            <small className="muted">Counts shared spending. Personal buys (only one person shares in them) are left out.</small>
+            <div className="field">
+              <span>Leave out of the budget</span>
+              <div className="chip-row">
+                {CATEGORY_LIST.map((c) => (
+                  <button
+                    type="button"
+                    key={c.id}
+                    className={`chip ${skip.has(c.id) ? 'on' : ''}`}
+                    aria-pressed={skip.has(c.id)}
+                    onClick={() => {
+                      const s = new Set(skip);
+                      s.has(c.id) ? s.delete(c.id) : s.add(c.id);
+                      setSkip(s);
+                    }}
+                  >
+                    {c.emoji} {c.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <small className="muted">
+              Counts shared spending. Personal buys (only one person shares in them) are left out, and you can leave out a single expense on its own page.
+            </small>
           </fieldset>
         )}
 
@@ -198,7 +221,7 @@ export function TripToolsSheet({ state, reload, onClose }) {
 
 // ---------- budget ----------
 
-function Progress({ value, max, tone, label }) {
+export function Progress({ value, max, tone, label }) {
   const pct = max ? Math.min(100, (value / max) * 100) : 0;
   return (
     <div className="progress" role="img" aria-label={label}>
@@ -212,7 +235,7 @@ export function BudgetStrip({ state }) {
   if (!hasTool(state, 'budget')) return null;
   const b = budgetStatus(state, todayISO());
   if (!b || !b.total) return null;
-  const tone = budgetTone(b.spent, b.total);
+  const tone = budgetTone(b.used, b.total);
   const money = (v) => formatMoney(v, b.currency);
   return (
     <a className="budget-strip" {...linkProps(`/g/${state.group.id}?tab=insights`)}>
@@ -222,7 +245,7 @@ export function BudgetStrip({ state }) {
         </span>
         {b.daily?.kind === 'today' && <span className={`small ${b.daily.over ? 'neg' : 'pos'}`}>Today: {money(b.daily.amount)} more</span>}
       </span>
-      <Progress value={b.spent} max={b.total} tone={tone} label={`${Math.round(b.pct * 100)}% of the budget used. ${TONE_LABEL[tone]}.`} />
+      <Progress value={b.used} max={b.total} tone={tone} label={`${Math.round(b.pct * 100)}% of the budget used. ${TONE_LABEL[tone]}.`} />
     </a>
   );
 }
@@ -243,7 +266,7 @@ export function BudgetCard({ state, onEdit }) {
       </section>
     );
   }
-  const tone = b.total ? budgetTone(b.spent, b.total) : 'good';
+  const tone = b.total ? budgetTone(b.used, b.total) : 'good';
   return (
     <section className="insight-card budget-card">
       <div className="section-head">
@@ -258,13 +281,13 @@ export function BudgetCard({ state, onEdit }) {
             <strong className={b.left < 0 ? 'neg' : ''}>{b.left >= 0 ? money(b.left) : money(-b.left)}</strong>
             <span className="muted">{b.left >= 0 ? `left of ${money(b.total)}` : `over the ${money(b.total)} budget`}</span>
           </div>
-          <Progress value={b.spent} max={b.total} tone={tone} label={`${Math.round(b.pct * 100)}% used`} />
+          <Progress value={b.used} max={b.total} tone={tone} label={`${Math.round(b.pct * 100)}% used`} />
           <p className="budget-meta">
             <span className={`tone-text-${tone}`}>
               {tone === 'good' ? '✓' : '!'} {TONE_LABEL[tone]}
             </span>
             <span className="muted">
-              {money(b.spent)} spent · {Math.round(b.pct * 100)}%
+              {money(b.spent)} spent{b.toPay > 0 && ` + ${money(b.toPay)} to pay later`} · {Math.round(b.pct * 100)}%
             </span>
           </p>
           {b.daily && (
@@ -310,6 +333,11 @@ export function BudgetCard({ state, onEdit }) {
             );
           })}
         </ul>
+      )}
+      {b.leftOut > 0 && (
+        <p className="muted small">
+          {b.leftOut} {b.leftOut === 1 ? 'expense is' : 'expenses are'} left out of the budget.
+        </p>
       )}
       {b.skipped > 0 && (
         <p className="muted small">
@@ -473,6 +501,7 @@ export function QuickStrip({ state }) {
 const describe = (it, state) => {
   const b = it.body;
   if (it.action === 'save_payment') return b.kind === 'kitty_in' ? 'Money added to the kitty' : 'A payment';
+  if (it.action === 'delete_private') return 'Deleting a private expense';
   if (it.action === 'delete_expense') return `Deleting “${state.expenses.find((e) => e.id === b.id)?.desc ?? 'an expense'}”`;
   return `“${b.desc}”`;
 };

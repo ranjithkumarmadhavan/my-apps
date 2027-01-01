@@ -29,8 +29,9 @@ const IDEA_STATUSES = ['new', 'planned', 'done'];
 const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick', 'docs']; // optional trip tools, per group
 // Features the system admin can switch off for everyone (Dashboard → Features). The trip tools above, plus these.
 // Switching one off hides it and refuses its actions; nothing is deleted, and each group's own choice comes back.
-const SWITCHES = ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push'];
+const SWITCHES = ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push', 'later', 'private', 'mybudget'];
 const ACTION_SWITCH = [
+    'save_later' => 'later', 'save_private' => 'private', 'my_budget' => 'mybudget',
     'save_item' => 'checklist', 'toggle_item' => 'checklist', 'delete_item' => 'checklist',
     'save_plan' => 'plan', 'delete_plan' => 'plan',
     'create_poll' => 'polls', 'vote_poll' => 'polls', 'close_poll' => 'polls', 'delete_poll' => 'polls',
@@ -42,6 +43,7 @@ const CHECKLIST_MAX = 300;
 const PLAN_MAX = 300;
 const POLLS_MAX = 100;
 const DOCS_MAX = 50;
+const PRIVATE_MAX = 1000; // "only me" expenses per person per group
 const DOC_BYTES = 10485760; // 10 MB per file
 const DOC_KINDS = ['flight', 'stay', 'cab', 'train', 'entry', 'other'];
 const IMAGE_MAX_SIDE = 2400;
@@ -311,6 +313,42 @@ const SPLITEASY_SCHEMA = [
         name VARCHAR(20) PRIMARY KEY,
         at INT NOT NULL
     ) ENGINE=InnoDB',
+    // pay later: something part paid. What's left = total - the live expenses pointing at it (2027-01)
+    'CREATE TABLE IF NOT EXISTS se_later (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        group_id INT UNSIGNED NOT NULL,
+        title VARCHAR(80) NOT NULL,
+        currency CHAR(3) NOT NULL,
+        total BIGINT NOT NULL,
+        due DATE NULL,
+        version INT UNSIGNED NOT NULL DEFAULT 1,
+        created_by INT UNSIGNED NOT NULL,
+        created_at INT NOT NULL,
+        updated_at INT NOT NULL,
+        INDEX (group_id),
+        INDEX (due),
+        FOREIGN KEY (group_id) REFERENCES se_groups(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
+    'ALTER TABLE se_expenses ADD COLUMN later_id INT UNSIGNED NULL, ADD COLUMN in_budget TINYINT(1) NOT NULL DEFAULT 1, ADD INDEX idx_later (later_id)',
+    // "only me" expenses live in their own table, so they can't leak into balances, totals or exports (2027-01)
+    'CREATE TABLE IF NOT EXISTS se_private (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        group_id INT UNSIGNED NOT NULL,
+        member_id INT UNSIGNED NOT NULL,
+        description VARCHAR(80) NOT NULL,
+        currency CHAR(3) NOT NULL,
+        amount BIGINT NOT NULL,
+        spent_on DATE NOT NULL,
+        category VARCHAR(20) NOT NULL DEFAULT \'\',
+        client_id CHAR(36) NULL,
+        created_at INT NOT NULL,
+        updated_at INT NOT NULL,
+        INDEX (member_id),
+        UNIQUE KEY uniq_client (group_id, client_id),
+        FOREIGN KEY (group_id) REFERENCES se_groups(id) ON DELETE CASCADE,
+        FOREIGN KEY (member_id) REFERENCES se_members(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
+    'ALTER TABLE se_members ADD COLUMN my_budget BIGINT NOT NULL DEFAULT 0',
 ];
 
 $in = input();
@@ -422,6 +460,47 @@ function bump(PDO $db, int $groupId): void
     $db->prepare('UPDATE se_groups SET version = version + 1, updated_at = ? WHERE id = ?')->execute([time(), $groupId]);
 }
 
+/** A change only its owner can see: their other devices refetch, but the group doesn't look updated to anyone. */
+function bump_quiet(PDO $db, int $groupId): void
+{
+    $db->prepare('UPDATE se_groups SET version = version + 1 WHERE id = ?')->execute([$groupId]);
+}
+
+/** The pay-later item's "full price": more than what has been paid of it. */
+function later_total($value, int $paid): int
+{
+    if (!is_int($value) || $value > MAX_AMOUNT) fail('Please enter the full price');
+    if ($value <= $paid) fail("The full price must be more than what's already paid");
+    return $value;
+}
+
+function later_paid(PDO $db, int $laterId): int
+{
+    $st = $db->prepare('SELECT COALESCE(SUM(amount), 0) FROM se_expenses WHERE later_id = ? AND deleted = 0');
+    $st->execute([$laterId]);
+    return (int) $st->fetchColumn();
+}
+
+/** What only this member may see: their private expenses and their own budget. Nobody else, not even the admin. */
+function my_things(PDO $db, int $gid, int $meId): array
+{
+    if ($meId === ADMIN_MEMBER) return ['budget' => 0, 'expenses' => []];
+    $st = $db->prepare('SELECT my_budget FROM se_members WHERE id = ?');
+    $st->execute([$meId]);
+    $budget = (int) $st->fetchColumn();
+    $st = $db->prepare('SELECT * FROM se_private WHERE group_id = ? AND member_id = ? ORDER BY spent_on DESC, id DESC');
+    $st->execute([$gid, $meId]);
+    return ['budget' => $budget, 'expenses' => array_map(fn ($p) => [
+        'id' => (int) $p['id'],
+        'desc' => $p['description'],
+        'currency' => $p['currency'],
+        'amount' => (int) $p['amount'],
+        'date' => $p['spent_on'],
+        'category' => $p['category'],
+        'createdAt' => (int) $p['created_at'],
+    ], $st->fetchAll())];
+}
+
 function log_activity(PDO $db, int $groupId, int $memberId, array $data): void
 {
     $db->prepare('INSERT INTO se_activity (group_id, member_id, data, at) VALUES (?, ?, ?, ?)')
@@ -494,6 +573,8 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
             'category' => $e['category'],
             'splitType' => $e['split_type'],
             'kitty' => (bool) $e['kitty'],
+            'inBudget' => (bool) $e['in_budget'],
+            'laterId' => $e['later_id'] === null ? null : (int) $e['later_id'],
             'seq' => (int) $e['seq'],
             'version' => (int) $e['version'],
             'createdBy' => (int) $e['created_by'],
@@ -513,6 +594,18 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
             $expenses[(int) $s['expense_id']]['shares'][] = ['m' => (int) $s['member_id'], 'a' => (int) $s['amount'], 'w' => (int) $s['weight']];
         }
     }
+
+    $st = $db->prepare('SELECT * FROM se_later WHERE group_id = ? ORDER BY due IS NULL, due, id');
+    $st->execute([$gid]);
+    $later = array_map(fn ($l) => [
+        'id' => (int) $l['id'],
+        'title' => $l['title'],
+        'currency' => $l['currency'],
+        'total' => (int) $l['total'],
+        'due' => $l['due'],
+        'version' => (int) $l['version'],
+        'by' => (int) $l['created_by'],
+    ], $st->fetchAll());
 
     $st = $db->prepare('SELECT * FROM se_payments WHERE group_id = ? AND deleted = 0 ORDER BY paid_on DESC, id DESC');
     $st->execute([$gid]);
@@ -650,6 +743,8 @@ function group_state(PDO $db, array $group, int $meId, int $uid): array
         'appOff' => switched_off(),
         'members' => $members,
         'expenses' => array_values($expenses),
+        'later' => $later,
+        'mine' => my_things($db, $gid, $meId),
         'payments' => $payments,
         'notes' => $notes,
         'contacts' => $contacts,
@@ -1127,15 +1222,39 @@ switch ($action) {
         $seq = $existing ? (int) $existing['seq'] : (int) $group['seq'];
         $shares = allocate($amount, $type, $split, $seq);
 
+        $inBudget = array_key_exists('inBudget', $in) ? !empty($in['inBudget']) : (!$existing || $existing['in_budget']);
+
+        // Part paid now, the rest later: a new pay-later item, or a payment towards one.
         $now = time();
+        $laterId = $existing ? $existing['later_id'] : ($in['laterId'] ?? null);
+        $laterRow = null;
+        if ($laterId !== null) {
+            $st = $db->prepare('SELECT * FROM se_later WHERE id = ? AND group_id = ?');
+            $st->execute([(int) $laterId, $gid]);
+            $laterRow = $st->fetch() ?: null;
+            if (!$existing && $laterRow) require_switch('later');
+            if ($laterRow && $laterRow['currency'] !== $currency) fail("This is part of a pay-later item kept in {$laterRow['currency']}");
+        }
+        $laterId = $laterRow ? (int) $laterRow['id'] : null; // the item was removed meanwhile: keep it as an ordinary expense
+        $rest = 0;
+        if (!$laterRow && is_array($in['later'] ?? null)) {
+            require_switch('later');
+            $full = later_total($in['later']['total'] ?? null, $amount);
+            $due = optional_date($in['later']['due'] ?? '');
+            $db->prepare('INSERT INTO se_later (group_id, title, currency, total, due, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+                ->execute([$gid, $desc, $currency, $full, $due, $me, $now, $now]);
+            $laterId = (int) $db->lastInsertId();
+            $rest = $full - $amount;
+        }
+
         if ($existing) {
-            $db->prepare('UPDATE se_expenses SET description = ?, currency = ?, amount = ?, spent_on = ?, category = ?, split_type = ?, kitty = ?, version = version + 1, updated_by = ?, updated_at = ? WHERE id = ?')
-                ->execute([$desc, $currency, $amount, $date, $category, $type, $kitty ? 1 : 0, $me, $now, $id]);
+            $db->prepare('UPDATE se_expenses SET later_id = ?, in_budget = ?, description = ?, currency = ?, amount = ?, spent_on = ?, category = ?, split_type = ?, kitty = ?, version = version + 1, updated_by = ?, updated_at = ? WHERE id = ?')
+                ->execute([$laterId, $inBudget ? 1 : 0, $desc, $currency, $amount, $date, $category, $type, $kitty ? 1 : 0, $me, $now, $id]);
             $db->prepare('DELETE FROM se_expense_payers WHERE expense_id = ?')->execute([$id]);
             $db->prepare('DELETE FROM se_expense_shares WHERE expense_id = ?')->execute([$id]);
         } else {
-            $db->prepare('INSERT INTO se_expenses (group_id, description, currency, amount, spent_on, category, split_type, kitty, client_id, seq, created_by, updated_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-                ->execute([$gid, $desc, $currency, $amount, $date, $category, $type, $kitty ? 1 : 0, $cid, $seq, $me, $me, $now, $now]);
+            $db->prepare('INSERT INTO se_expenses (group_id, later_id, in_budget, description, currency, amount, spent_on, category, split_type, kitty, client_id, seq, created_by, updated_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+                ->execute([$gid, $laterId, $inBudget ? 1 : 0, $desc, $currency, $amount, $date, $category, $type, $kitty ? 1 : 0, $cid, $seq, $me, $me, $now, $now]);
             $id = (int) $db->lastInsertId();
             $db->prepare('UPDATE se_groups SET seq = seq + 1 WHERE id = ?')->execute([$gid]);
         }
@@ -1143,7 +1262,7 @@ switch ($action) {
         foreach ($payers as $p) $ins->execute([$id, $p['m'], $p['a']]);
         $ins = $db->prepare('INSERT INTO se_expense_shares (expense_id, member_id, amount, weight) VALUES (?, ?, ?, ?)');
         foreach ($shares as $s) $ins->execute([$id, $s['m'], $s['a'], $s['w']]);
-        log_activity($db, $gid, $me, ['type' => $existing ? 'expense_edit' : 'expense_add', 'desc' => $desc, 'currency' => $currency, 'amount' => $amount]);
+        log_activity($db, $gid, $me, ['type' => $existing ? 'expense_edit' : 'expense_add', 'desc' => $desc, 'currency' => $currency, 'amount' => $amount] + ($rest ? ['rest' => $rest] : []));
         bump($db, $gid);
         $db->commit();
         if (!$existing) {
@@ -1169,8 +1288,101 @@ switch ($action) {
         if (!$e) fail('This expense was already deleted', 409);
         if ((int) $e['version'] !== (int) ($in['version'] ?? 0)) fail('Someone else just changed this expense. Reload to see their changes.', 409);
         $db->prepare('UPDATE se_expenses SET deleted = 1, updated_by = ?, updated_at = ? WHERE id = ?')->execute([$me, time(), $e['id']]);
+        if ($e['later_id'] !== null) {
+            // The last payment towards a pay-later item takes the item with it.
+            $db->prepare('DELETE FROM se_later WHERE id = ? AND NOT EXISTS (SELECT 1 FROM se_expenses WHERE later_id = ? AND deleted = 0)')->execute([$e['later_id'], $e['later_id']]);
+        }
         log_activity($db, (int) $group['id'], $me, ['type' => 'expense_delete', 'desc' => $e['description'], 'currency' => $e['currency'], 'amount' => (int) $e['amount']]);
         bump($db, (int) $group['id']);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'save_later': // change the title, full price or due date; items start with an expense (save_expense + later)
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $row = find_row($db, 'se_later', $group, $in['id'] ?? 0, 'This was already removed from Pay later');
+        if ((int) $row['version'] !== (int) ($in['version'] ?? 0)) fail('Someone else just changed this. Close it to see their version.', 409);
+        $title = clean_text($in['title'] ?? '', 80);
+        if ($title === '') fail('Please add a name');
+        $total = later_total($in['total'] ?? null, later_paid($db, (int) $row['id']));
+        $due = optional_date($in['due'] ?? '');
+        $db->prepare('UPDATE se_later SET title = ?, total = ?, due = ?, version = version + 1, updated_at = ? WHERE id = ?')->execute([$title, $total, $due, time(), $row['id']]);
+        log_activity($db, (int) $group['id'], $me, ['type' => 'later_edit', 'desc' => $title, 'currency' => $row['currency'], 'amount' => $total]);
+        bump($db, (int) $group['id']);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'delete_later': // nothing more to pay: what was paid stays as ordinary expenses
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $row = find_row($db, 'se_later', $group, $in['id'] ?? 0, 'This was already removed from Pay later');
+        $rest = max(0, (int) $row['total'] - later_paid($db, (int) $row['id']));
+        $db->prepare('UPDATE se_expenses SET later_id = NULL WHERE later_id = ?')->execute([$row['id']]);
+        $db->prepare('DELETE FROM se_later WHERE id = ?')->execute([$row['id']]);
+        log_activity($db, (int) $group['id'], $me, ['type' => 'later_delete', 'desc' => $row['title'], 'currency' => $row['currency'], 'amount' => $rest]);
+        bump($db, (int) $group['id']);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'save_private': // "only me": no activity, no notification, nothing anyone else can see
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        if ($me === ADMIN_MEMBER) fail('Only members can keep private expenses here', 403);
+        $gid = (int) $group['id'];
+        $desc = clean_text($in['desc'] ?? '', 80);
+        $currency = clean_currency($in['currency'] ?? '');
+        $amount = valid_amount($in['amount'] ?? null);
+        $date = valid_date($in['date'] ?? '');
+        $category = in_array($in['category'] ?? '', CATEGORIES, true) ? $in['category'] : '';
+        if ($desc === '') fail('Please add a description');
+        if ($currency === '') fail('Unknown currency');
+        $id = (int) ($in['id'] ?? 0);
+        if ($id) {
+            $st = $db->prepare('SELECT id FROM se_private WHERE id = ? AND group_id = ? AND member_id = ?');
+            $st->execute([$id, $gid, $me]);
+            if (!$st->fetchColumn()) fail('This expense no longer exists', 404);
+            $db->prepare('UPDATE se_private SET description = ?, currency = ?, amount = ?, spent_on = ?, category = ?, updated_at = ? WHERE id = ?')
+                ->execute([$desc, $currency, $amount, $date, $category, time(), $id]);
+        } else {
+            $cid = client_id($in['clientId'] ?? null);
+            if ($cid) {
+                $st = $db->prepare('SELECT id FROM se_private WHERE group_id = ? AND member_id = ? AND client_id = ?');
+                $st->execute([$gid, $me, $cid]);
+                $saved = $st->fetchColumn();
+                if ($saved) {
+                    $db->commit();
+                    reply(['privateId' => (int) $saved]);
+                }
+            }
+            $st = $db->prepare('SELECT COUNT(*) FROM se_private WHERE member_id = ?');
+            $st->execute([$me]);
+            if ((int) $st->fetchColumn() >= PRIVATE_MAX) fail('You have too many private expenses here. Delete some old ones first.');
+            $db->prepare('INSERT INTO se_private (group_id, member_id, description, currency, amount, spent_on, category, client_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+                ->execute([$gid, $me, $desc, $currency, $amount, $date, $category, $cid, time(), time()]);
+            $id = (int) $db->lastInsertId();
+        }
+        bump_quiet($db, $gid);
+        $db->commit();
+        reply(['privateId' => $id]);
+
+    case 'delete_private':
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        $st = $db->prepare('DELETE FROM se_private WHERE id = ? AND group_id = ? AND member_id = ?');
+        $st->execute([(int) ($in['id'] ?? 0), $group['id'], $me]);
+        if (!$st->rowCount()) fail('This expense was already deleted', 404);
+        bump_quiet($db, (int) $group['id']);
+        $db->commit();
+        reply(['ok' => true]);
+
+    case 'my_budget': // a limit only its owner sees, in the group currency; 0 removes it
+        $db->beginTransaction();
+        [$group, $me] = membership($db, (int) ($in['groupId'] ?? 0), $uid, true);
+        if ($me === ADMIN_MEMBER) fail('Only members can set a personal budget here', 403);
+        $amount = $in['amount'] ?? null;
+        if (!is_int($amount) || $amount < 0 || $amount > MAX_AMOUNT) fail('Please check the budget');
+        $db->prepare('UPDATE se_members SET my_budget = ? WHERE id = ?')->execute([$amount, $me]);
+        bump_quiet($db, (int) $group['id']);
         $db->commit();
         reply(['ok' => true]);
 
@@ -1356,7 +1568,10 @@ switch ($action) {
                 if (!is_int($v) || $v < 0 || $v > MAX_AMOUNT) fail('Please check the category budgets');
                 if ($v > 0) $cats[$c] = $v;
             }
-            $budget = json_encode(['total' => $total, 'cats' => (object) $cats]);
+            // Categories left out of the budget (older app versions don't send the list: keep it).
+            $skip = array_key_exists('skip', $b) ? (array) $b['skip'] : (json_decode($group['budget'] ?: '{}', true)['skip'] ?? []);
+            $skip = array_values(array_intersect(CATEGORIES, $skip));
+            $budget = json_encode(['total' => $total, 'cats' => (object) $cats] + ($skip ? ['skip' => $skip] : []));
             if ($budget !== $group['budget']) require_switch('budget');
         }
         $holder = $group['kitty_holder'] === null ? null : (int) $group['kitty_holder'];

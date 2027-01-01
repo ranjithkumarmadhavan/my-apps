@@ -6,7 +6,7 @@ import { api } from './api';
 import { isOn } from './switches';
 
 export const PUSH_KINDS = [
-  { id: 'money', label: 'Expenses and payments with you', hint: 'Someone adds an expense you share in, or records a payment to or from you.' },
+  { id: 'money', label: 'Expenses and payments with you', hint: 'Someone adds an expense you share in or records a payment with you, or something in Pay later is due today.' },
   { id: 'tags', label: 'When someone tags you', hint: '@Name in a group note.' },
   { id: 'remind', label: 'Reminders to settle up', hint: 'A friend taps 🔔 next to what you owe them.' },
   { id: 'tickets', label: 'Tickets needed today', hint: 'At 8 AM on trip days, if the group keeps tickets in SplitEasy.' },

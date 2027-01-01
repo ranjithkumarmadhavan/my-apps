@@ -37,8 +37,86 @@ function toGroupCurrency(group, amount, cur) {
 }
 
 /**
+ * Things part paid, with the rest still to pay. What's left is worked out from the expenses paid towards
+ * each one; `last` is the newest of those (its split and category carry over to the next payment).
+ */
+export function laterItems(state) {
+  if (!isOn('later')) return [];
+  return (state.later ?? [])
+    .map((l) => {
+      const linked = state.expenses.filter((e) => e.laterId === l.id).sort((a, b) => b.createdAt - a.createdAt || b.id - a.id);
+      const paid = linked.reduce((s, e) => s + e.amount, 0);
+      return { ...l, paid, left: l.total - paid, last: linked[0] };
+    })
+    .filter((l) => l.last && l.left > 0)
+    .sort((a, b) => (a.due ?? '9999').localeCompare(b.due ?? '9999') || a.id - b.id);
+}
+
+/** A new expense paying the rest of a pay-later item, split like the last payment towards it. */
+export function restExpense(item) {
+  const e = item.last;
+  let shares = e.shares;
+  if (e.splitType === 'exact') {
+    // Exact amounts were for the earlier payment: scale them to what's left.
+    shares = e.shares.map((s) => ({ ...s, w: Math.floor((s.w * item.left) / e.amount) }));
+    const first = shares.find((s) => s.w > 0) ?? shares[0];
+    first.w += item.left - shares.reduce((sum, s) => sum + s.w, 0);
+  }
+  return { ...e, desc: `${item.title} (rest)`.slice(0, 80), amount: item.left, shares, kitty: false };
+}
+
+/** What can still be spent on each remaining day, with today's spending already taken off today. */
+function dailyAllowance(group, today, total, spent, spentToday) {
+  if (!total || !group.tripEnd || today > group.tripEnd) return null;
+  const before = group.tripStart && today < group.tripStart;
+  const days = daysBetween(before ? group.tripStart : today, group.tripEnd) + 1;
+  if (before) return { kind: 'per-day', amount: Math.max(0, Math.floor((total - spent) / days)), days };
+  const perDay = Math.floor((total - (spent - spentToday)) / days);
+  return { kind: 'today', amount: Math.max(0, perDay - spentToday), over: spentToday > perDay, days };
+}
+
+/** The viewer's own budget for this trip: their share of every expense plus their private ones. Null when not set. */
+export function myBudgetStatus(state, today) {
+  const { group, meId } = state;
+  const mine = state.mine ?? { budget: 0, expenses: [] };
+  const sum = { spent: 0, today: 0, toPay: 0, skipped: 0, priv: 0 };
+  const add = (raw, cur, key, isToday) => {
+    if (!raw) return;
+    const v = toGroupCurrency(group, raw, cur);
+    if (v === null) return void sum.skipped++;
+    sum[key] += v;
+    if (isToday) sum.today += v;
+    return v;
+  };
+  for (const e of state.expenses) add(e.shares.find((s) => s.m === meId)?.a ?? 0, e.currency, 'spent', e.date === today && !e.laterId);
+  for (const p of isOn('private') ? mine.expenses : []) sum.priv += add(p.amount, p.currency, 'spent', p.date === today) ?? 0;
+  for (const l of laterItems(state)) {
+    const share = l.last.shares.find((s) => s.m === meId)?.a ?? 0;
+    add(Math.round((l.left * share) / l.last.amount), l.currency, 'toPay', false);
+  }
+  const total = mine.budget;
+  const used = sum.spent + sum.toPay;
+  return {
+    currency: group.currency,
+    total,
+    spent: sum.spent,
+    priv: sum.priv,
+    toPay: sum.toPay,
+    used,
+    left: total - used,
+    pct: total ? used / total : 0,
+    skipped: sum.skipped,
+    daily: dailyAllowance(group, today, total, used, sum.today),
+  };
+}
+
+/** Does this expense count towards the group budget? Not personal buys, nor what the group chose to leave out. */
+export const countsInBudget = (group, e) => !isPersonal(e) && e.inBudget !== false && !group.budget?.skip?.includes(e.category);
+
+/**
  * Budget progress in the group currency, counting shared spending only (personal buys are left out,
- * like in Insights). Returns null when no budget is set.
+ * like in Insights, and so are expenses and categories the group leaves out). Money still to pay on
+ * pay-later items is already taken off what's left. Returns null when no budget is set.
  */
 export function budgetStatus(state, today) {
   const { group } = state;
@@ -48,41 +126,47 @@ export function budgetStatus(state, today) {
   let spent = 0;
   let spentToday = 0;
   let skipped = 0;
+  let toPay = 0;
+  let leftOut = 0;
   const byCat = {};
   for (const e of state.expenses) {
     if (isPersonal(e)) continue;
+    if (!countsInBudget(group, e)) {
+      leftOut++;
+      continue;
+    }
     const v = toGroupCurrency(group, e.amount, e.currency);
     if (v === null) {
       skipped++;
       continue;
     }
     spent += v;
-    if (e.date === today) spentToday += v;
+    if (e.date === today && !e.laterId) spentToday += v; // a villa's final payment isn't today's pocket money
     const c = e.category || 'none';
     byCat[c] = (byCat[c] ?? 0) + v;
   }
 
-  // What's left for each remaining day of the trip, with today's spending already taken off today.
-  let daily = null;
-  if (total && group.tripEnd && today <= group.tripEnd) {
-    const before = group.tripStart && today < group.tripStart;
-    const from = before ? group.tripStart : today;
-    const days = daysBetween(from, group.tripEnd) + 1;
-    if (before) daily = { kind: 'per-day', amount: Math.max(0, Math.floor((total - spent) / days)), days };
-    else {
-      const perDay = Math.floor((total - (spent - spentToday)) / days);
-      daily = { kind: 'today', amount: Math.max(0, perDay - spentToday), over: spentToday > perDay, days };
-    }
+  for (const l of laterItems(state)) {
+    if (!countsInBudget(group, l.last)) continue;
+    const v = toGroupCurrency(group, l.left, l.currency);
+    if (v === null) continue;
+    toPay += v;
+    const c = l.last.category || 'none';
+    byCat[c] = (byCat[c] ?? 0) + v;
   }
+  const used = spent + toPay;
   return {
     currency: group.currency,
     total,
     spent,
-    left: total - spent,
-    pct: total ? spent / total : 0,
+    toPay,
+    used,
+    leftOut,
+    left: total - used,
+    pct: total ? used / total : 0,
     cats: Object.entries(catBudgets).map(([id, budget]) => ({ id, budget, spent: byCat[id] ?? 0 })),
     skipped,
-    daily,
+    daily: dailyAllowance(group, today, total, used, spentToday),
   };
 }
 

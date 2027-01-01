@@ -2838,3 +2838,98 @@ a.chip:hover {
 .form-actions.even {
   grid-template-columns: 1fr 1fr;
 }
+
+/* ---------- pay later, private expenses, my budget ---------- */
+.switch-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
+}
+
+.switch-row .row-title,
+.switch-row .row-sub {
+  white-space: normal;
+}
+
+.switch-row input.switch:disabled {
+  opacity: 0.5;
+}
+
+.audience {
+  margin-bottom: 16px;
+}
+
+.audience p {
+  margin: 8px 0 0;
+}
+
+.later-card {
+  margin-top: 12px;
+  padding: 14px 16px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.later-card .section-head,
+.later-card h3 {
+  margin: 0;
+}
+
+.later-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+}
+
+.later-list li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+}
+
+.later-list li + li {
+  border-top: 1px solid var(--border);
+}
+
+.later-list li:last-child {
+  padding-bottom: 0;
+}
+
+.later-main {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.later-note {
+  margin-top: 12px;
+}
+
+.private-row {
+  background: var(--surface-2);
+}
+
+.my-budget-lines {
+  list-style: none;
+  margin: 10px 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.my-budget-lines li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
