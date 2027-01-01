@@ -51,27 +51,51 @@ function input(): array
     return is_array($body) ? $body : [];
 }
 
+/** MySQL refusing one more connection for now: too many in total (1040) or for our user (1203, 1226), or not answering (2002, 2003, 2006, 2013). */
+const DB_BUSY_CODES = [1040, 1203, 1226, 2002, 2003, 2006, 2013];
+const DB_RETRY_MS = [120, 300, 700]; // waits before the 2nd, 3rd and 4th try
+
+/**
+ * Opens the connection. When the database is briefly full it waits a moment and tries again; nothing has
+ * been read or saved yet, so that is always safe. Every refusal goes to the PHP error log with its MySQL
+ * code, so the log tells which limit was hit.
+ */
+function connect_db(array $c): PDO
+{
+    for ($try = 0; ; $try++) {
+        try {
+            $db = new PDO(
+                "mysql:host={$c['db_host']};dbname={$c['db_name']};charset=utf8mb4",
+                $c['db_user'],
+                $c['db_pass'],
+                [
+                    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                    PDO::ATTR_EMULATE_PREPARES => false,
+                ]
+            );
+            if ($try) error_log('apps db: connected on try ' . ($try + 1));
+            return $db;
+        } catch (Throwable $e) {
+            $code = preg_match('/\[(\d{4})\]/', $e->getMessage(), $m) ? (int) $m[1] : (int) $e->getCode();
+            // An hourly allowance that is used up won't come back within a second.
+            $busy = in_array($code, DB_BUSY_CODES, true) && !str_contains($e->getMessage(), 'per_hour');
+            $why = str_replace([$c['db_user'], $c['db_name'], $c['db_pass']], '***', $e->getMessage());
+            error_log('apps db: refused on try ' . ($try + 1) . ": $why");
+            if (!$busy || !isset(DB_RETRY_MS[$try])) fail('The server is busy. Please try again in a moment.', 503);
+            $wait = DB_RETRY_MS[$try];
+            usleep(random_int($wait * 500, $wait * 1500)); // spread out, so waiting requests don't all come back together
+        }
+    }
+}
+
 function db(): PDO
 {
     static $db = null;
     if ($db !== null) {
         return $db;
     }
-    $c = config();
-    try {
-        $db = new PDO(
-            "mysql:host={$c['db_host']};dbname={$c['db_name']};charset=utf8mb4",
-            $c['db_user'],
-            $c['db_pass'],
-            [
-                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-                PDO::ATTR_EMULATE_PREPARES => false,
-            ]
-        );
-    } catch (Throwable $e) {
-        fail('Server unavailable', 503);
-    }
+    $db = connect_db(config());
     migrate($db, 'accounts', ACCOUNT_SCHEMA);
     return $db;
 }
