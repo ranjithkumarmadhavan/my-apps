@@ -13,7 +13,7 @@ function client() {
 }
 let fails = 0;
 const ok = (label, cond, extra = '') => { if (!cond) fails++; console.log(cond ? 'PASS' : 'FAIL', label, extra); };
-const pw = 'T' + crypto.randomUUID(), o = client(), m = client(), x = client(), d = '@deploytest.spliteasy.test';
+const pw = 'T' + crypto.randomUUID(), o = client(), m = client(), x = client(), d = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6)}@deploytest.spliteasy.test`;
 for (const [c, n] of [[o, 'owner'], [m, 'mate'], [x, 'outsider']]) await c(A, { action: 'signup', name: n, email: n + d, password: pw });
 const id = (await o(S, { action: 'create_group', name: 'Trip test', currency: 'INR', guests: ['Guest'] }))[1].groupId;
 let g = (await o(S, { action: 'group', id }))[1];
@@ -26,7 +26,8 @@ ok('defaults', JSON.stringify(g.group.features) === '[]' && g.group.kittyHolder 
 // settings
 ok('bad dates', (await C(o, { action: 'trip_settings', tripStart: '2026-10-05', tripEnd: '2026-10-01' }))[0] === 400);
 ok('bad budget', (await C(o, { action: 'trip_settings', budget: { total: -5 } }))[0] === 400);
-ok('outsider', (await C(x, { action: 'trip_settings', features: ['budget'] }))[0] === 404);
+const out = await C(x, { action: 'trip_settings', features: ['budget'] });
+ok('outsider', out[0] === 404, JSON.stringify(out).slice(0, 300));
 let r = await C(m, { action: 'trip_settings', features: ['budget', 'kitty', 'nonsense', 'plan', 'checklist', 'polls'], tripStart: '2026-10-01', tripEnd: '2026-10-04', budget: { total: 1000000, cats: { food: 300000, junk: 5 } } });
 g = await G();
 ok('settings saved by a member', r[0] === 200 && g.group.features.join() === 'budget,kitty,checklist,plan,polls' && g.group.tripEnd === '2026-10-04' && g.group.budget.total === 1000000 && JSON.stringify(g.group.budget.cats) === '{"food":300000}', e(r) + JSON.stringify(g.group));
