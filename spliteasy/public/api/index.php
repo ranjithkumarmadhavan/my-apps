@@ -29,7 +29,7 @@ const IDEA_STATUSES = ['new', 'planned', 'done'];
 const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick', 'docs', 'food']; // optional trip tools, per group
 // Features the system admin can switch off for everyone (Dashboard → Features). The trip tools above, plus these.
 // Switching one off hides it and refuses its actions; nothing is deleted, and each group's own choice comes back.
-const SWITCHES = ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push', 'later', 'private', 'mybudget', 'duplicate', 'expense_notes', 'categories', 'food', 'doc_done', 'swipe'];
+const SWITCHES = ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push', 'later', 'private', 'mybudget', 'duplicate', 'expense_notes', 'categories', 'food', 'doc_done', 'swipe', 'insights_filters'];
 const ACTION_SWITCH = [
     'save_my_note' => 'expense_notes', 'save_category' => 'categories', 'delete_category' => 'categories',
     'save_later' => 'later', 'save_private' => 'private', 'my_budget' => 'mybudget',

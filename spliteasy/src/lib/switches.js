@@ -25,6 +25,7 @@ export const SWITCHES = [
   { id: 'swipe', emoji: '👈', label: 'Swipe to delete', blurb: 'On the checklist. The Delete button stays', group: 'Trips & settling' },
   { id: 'remind', emoji: '🔔', label: 'Settle-up reminders', blurb: '🔔 next to what someone owes', group: 'Trips & settling' },
   { id: 'close', emoji: '🏁', label: 'Close trip', group: 'Trips & settling' },
+  { id: 'insights_filters', emoji: '📊', label: 'Interactive insights', blurb: 'My trip and Private totals, category and date filters. Off: the simpler Insights', group: 'Trips & settling' },
   { id: 'summary', emoji: '🖼️', label: 'Trip summary picture', group: 'Trips & settling' },
   { id: 'push', emoji: '📲', label: 'Phone notifications', blurb: 'Turning this off also stops all sending', group: 'Notifications' },
 ];

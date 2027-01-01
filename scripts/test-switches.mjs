@@ -67,7 +67,7 @@ await set('remind', false);
 ok('remind refused', (await C(o, { action: 'remind', to: mate, currency: 'INR', amount: 100 }))[0] === 403);
 await set('remind', true);
 
-for (const f of ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push', 'later', 'private', 'mybudget', 'duplicate', 'expense_notes', 'categories', 'food', 'doc_done', 'swipe']) await set(f, true);
+for (const f of ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push', 'later', 'private', 'mybudget', 'duplicate', 'expense_notes', 'categories', 'food', 'doc_done', 'swipe', 'insights_filters']) await set(f, true);
 ok('all back on', (await admin(S, { action: 'admin_switches' }))[1].off.length === 0);
 for (const c of [m, o]) console.log('cleanup', (await c(A, { action: 'delete_account', confirm: 'DELETE', password: pw }))[1].ok);
 console.log(fails ? `${fails} FAILED` : 'ALL PASSED');

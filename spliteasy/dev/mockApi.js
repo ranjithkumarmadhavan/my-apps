@@ -22,7 +22,7 @@ const IDEA_APPS = ['spliteasy', 'site', 'new', 'other'];
 const IDEA_STATUSES = ['new', 'planned', 'done'];
 const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick', 'docs', 'food']; // optional trip tools, per group
 // Features the system admin can switch off for everyone (mirrors SWITCHES / ACTION_SWITCH in index.php).
-const SWITCHES = ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push', 'later', 'private', 'mybudget', 'duplicate', 'expense_notes', 'categories', 'food', 'doc_done', 'swipe'];
+const SWITCHES = ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push', 'later', 'private', 'mybudget', 'duplicate', 'expense_notes', 'categories', 'food', 'doc_done', 'swipe', 'insights_filters'];
 const ACTION_SWITCH = {
   save_my_note: 'expense_notes', save_category: 'categories', delete_category: 'categories',
   save_later: 'later', save_private: 'private', my_budget: 'mybudget',
