@@ -30,7 +30,7 @@ function png(w = 64, h = 48) {
 }
 const photo = png();
 
-const pw = 'T' + crypto.randomUUID(), o = client(), m = client(), x = client(), d = '@deploytest.spliteasy.test';
+const pw = 'T' + crypto.randomUUID(), o = client(), m = client(), x = client(), d = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6)}@deploytest.spliteasy.test`;
 for (const [c, n] of [[o, 'docsowner'], [m, 'docsmate'], [x, 'docsoutsider']]) await c(A, { action: 'signup', name: n, email: n + d, password: pw });
 const id = (await o(S, { action: 'create_group', name: 'Docs test', currency: 'INR' }))[1].groupId;
 let g = (await o(S, { action: 'group', id }))[1];

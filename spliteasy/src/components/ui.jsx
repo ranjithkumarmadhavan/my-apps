@@ -169,17 +169,6 @@ export function Segmented({ value, options, onChange, label }) {
   );
 }
 
-export const CATEGORY_LIST = [
-  { id: 'food', label: 'Food', emoji: '🍽️' },
-  { id: 'travel', label: 'Travel', emoji: '🚕' },
-  { id: 'stay', label: 'Stay', emoji: '🏨' },
-  { id: 'shopping', label: 'Shopping', emoji: '🛍️' },
-  { id: 'fun', label: 'Fun', emoji: '🎉' },
-  { id: 'bills', label: 'Bills', emoji: '🧾' },
-  { id: 'other', label: 'Other', emoji: '📦' },
-];
-export const categoryEmoji = (id) => CATEGORY_LIST.find((c) => c.id === id)?.emoji ?? '🧾';
-
 export const todayISO = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;

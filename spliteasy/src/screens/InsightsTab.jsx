@@ -3,11 +3,13 @@ import { buildInsights, currencyOptions, UNCATEGORIZED } from '../lib/insights';
 import { formatMoney } from '../lib/money';
 import { linkProps } from '../lib/router';
 import { ADMIN_MEMBER, people as lookup } from '../lib/useGroup';
-import { CATEGORY_LIST, Segmented, formatDate } from '../components/ui.jsx';
+import { categoryOf } from '../lib/categories';
+import { Segmented, formatDate } from '../components/ui.jsx';
 
 // Every category keeps its own colour whatever its rank (see --cat-* in styles.css).
-const CATS = [...CATEGORY_LIST, { id: UNCATEGORIZED, label: 'Uncategorized', emoji: '❔' }];
-const cat = (id) => CATS.find((c) => c.id === id) ?? CATS.at(-1);
+// A group's own categories share one slate colour; their emoji and name tell them apart.
+const NONE = { id: UNCATEGORIZED, label: 'Uncategorized', emoji: '❔' };
+const catColor = (id) => `var(--cat-${id}, var(--cat-own))`;
 const pct = (part, whole) => (whole ? Math.round((part / whole) * 100) : 0);
 
 export default function InsightsTab({ state }) {
@@ -20,6 +22,7 @@ export default function InsightsTab({ state }) {
   const mine = who === 'me' && !adminView;
   const data = useMemo(() => current && buildInsights(state, current, mine), [state, current, mine]);
   const { name } = lookup(state);
+  const cat = (id) => (id === UNCATEGORIZED || !categoryOf(state, id).id ? NONE : categoryOf(state, id));
 
   if (!data || (!data.count && !data.personal.length)) {
     return (
@@ -84,10 +87,10 @@ export default function InsightsTab({ state }) {
             )}
           </section>
 
-          <CategoryCard data={data} money={money} groupId={state.group.id} />
+          <CategoryCard cat={cat} data={data} money={money} groupId={state.group.id} />
           <TimelineCard data={data} money={money} />
           {!mine && data.people.length > 1 && <PaidCard data={data} money={money} name={name} />}
-          <TopCard data={data} money={money} groupId={state.group.id} />
+          <TopCard cat={cat} data={data} money={money} groupId={state.group.id} />
         </>
       )}
       {data.personal.length > 0 && <PersonalCard data={data} money={money} name={name} groupId={state.group.id} mine={mine} />}
@@ -123,7 +126,7 @@ function ExpenseLinks({ rows, money, groupId }) {
 
 // ---------- by category: donut + list (the list doubles as the legend and the table) ----------
 
-function CategoryCard({ data, money, groupId }) {
+function CategoryCard({ cat, data, money, groupId }) {
   const [open, setOpen] = useState(null);
   const R = 15.9155; // circumference 100, so dash lengths are percentages
   const GAP = data.categories.length > 1 ? 0.6 : 0;
@@ -145,7 +148,7 @@ function CategoryCard({ data, money, groupId }) {
                 r={R}
                 fill="none"
                 strokeWidth={open === c.id ? 7.5 : 6}
-                style={{ stroke: `var(--cat-${c.id})` }}
+                style={{ stroke: catColor(c.id) }}
                 strokeDasharray={`${Math.max(len - GAP, 0.01)} ${100 - Math.max(len - GAP, 0.01)}`}
                 strokeDashoffset={25 - offset}
                 className={open && open !== c.id ? 'dim' : ''}
@@ -168,11 +171,11 @@ function CategoryCard({ data, money, groupId }) {
         {data.categories.map((c) => (
           <li key={c.id} className={open === c.id ? 'open' : ''}>
             <button type="button" onClick={() => setOpen(open === c.id ? null : c.id)} aria-expanded={open === c.id}>
-              <span className="swatch" style={{ background: `var(--cat-${c.id})` }} aria-hidden />
+              <span className="swatch" style={{ background: catColor(c.id) }} aria-hidden />
               <span className="cat-name">
                 {cat(c.id).emoji} {cat(c.id).label}
                 <span className="bar" aria-hidden>
-                  <span style={{ width: `${pct(c.total, data.categories[0].total)}%`, background: `var(--cat-${c.id})` }} />
+                  <span style={{ width: `${pct(c.total, data.categories[0].total)}%`, background: catColor(c.id) }} />
                 </span>
               </span>
               <span className="cat-amount">
@@ -289,7 +292,7 @@ function PaidCard({ data, money, name }) {
 
 // ---------- biggest expenses ----------
 
-function TopCard({ data, money, groupId }) {
+function TopCard({ cat, data, money, groupId }) {
   if (data.top.length < 2) return null;
   return (
     <Card title="Biggest expenses">

@@ -2,6 +2,7 @@
 // device. Always light, so it looks the same for whoever receives it.
 import { balances, combine, formatMoney, settlePlan } from './money.js';
 import { buildInsights, currencyOptions, UNCATEGORIZED } from './insights.js';
+import { categoryOf } from './categories.js';
 import { daysBetween } from './trip.js';
 
 const W = 1080;
@@ -16,6 +17,11 @@ const CAT = {
   bills: ['#00b894', '🧾', 'Bills'],
   other: ['#008a17', '📦', 'Other'],
   [UNCATEGORIZED]: ['#a3aca8', '🧾', 'No category'],
+};
+// A group's own category: one shared slate, told apart by its emoji and name.
+const look = (state, id) => {
+  const own = CAT[id] ? null : categoryOf(state, id);
+  return CAT[id] ?? (own.id ? ['#4b5a66', own.emoji, own.label] : CAT[UNCATEGORIZED]);
 };
 const FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
 
@@ -50,7 +56,7 @@ export function summaryData(state) {
     perPerson: people ? Math.round((ins?.total ?? 0) / people) : 0,
     perDay: days ? Math.round((ins?.total ?? 0) / days) : 0,
     dates: first && last ? (first === last ? fmtDate(first, { day: 'numeric', month: 'short', year: 'numeric' }) : `${fmtDate(first, { day: 'numeric', month: 'short' })} – ${fmtDate(last, { day: 'numeric', month: 'short', year: 'numeric' })}`) : '',
-    cats: (ins?.categories ?? []).slice(0, 5),
+    cats: (ins?.categories ?? []).slice(0, 5).map((c) => ({ ...c, look: look(state, c.id) })),
     biggest: ins?.top?.[0]?.e ?? null,
     biggestValue: ins?.top?.[0]?.v ?? 0,
     topPayer: topPayer && topPayer.paid > 0 ? { name: name(topPayer.m), paid: topPayer.paid } : null,
@@ -143,7 +149,7 @@ export function drawSummary(canvas, d) {
   const max = Math.max(1, ...d.cats.map((c) => c.total));
   let y = cy + 118;
   for (const c of d.cats) {
-    const [color, emoji, label] = CAT[c.id] ?? CAT[UNCATEGORIZED];
+    const [color, emoji, label] = c.look;
     ctx.font = `400 32px ${FONT}`;
     ctx.fillStyle = '#121816';
     ctx.fillText(`${emoji} ${label}`, 96, y + 10);

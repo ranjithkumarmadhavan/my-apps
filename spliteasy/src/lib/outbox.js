@@ -10,7 +10,7 @@ import { allocate } from './money';
 import { cacheGet, cacheSet } from './offlineCache';
 
 const KEY = 'outbox';
-const QUEUEABLE = ['save_expense', 'delete_expense', 'save_payment', 'save_private', 'delete_private'];
+const QUEUEABLE = ['save_expense', 'delete_expense', 'save_payment', 'save_private', 'delete_private', 'save_my_note'];
 const isDelete = (action) => action.startsWith('delete_');
 const isPrivate = (action) => action.endsWith('_private'); // their ids are counted separately from shared expenses
 
@@ -60,6 +60,7 @@ export async function send(action, body) {
     const queued = items.find((x) => x.tempId === b.id);
     if (queued) {
       if (isDelete(action)) items = items.filter((x) => x !== queued);
+      else if (action === 'save_my_note') queued.body = { ...queued.body, myNote: b.note };
       else queued.body = { ...b, id: undefined, version: undefined, clientId: queued.body.clientId };
       save();
       emit();
@@ -89,8 +90,11 @@ function enqueue(action, body) {
   if (body.id > 0) {
     const prev = items.find((x) => x.status === 'pending' && x.body.id === body.id && x.groupId === body.groupId && isPrivate(x.action) === isPrivate(action));
     if (prev) {
-      prev.action = action;
-      prev.body = { ...body, version: prev.body.version };
+      if (action === 'save_my_note' && prev.action === 'save_expense') prev.body = { ...prev.body, myNote: body.note };
+      else {
+        prev.action = action;
+        prev.body = { ...body, version: prev.body.version ?? body.version };
+      }
       save();
       emit();
       return;
@@ -193,13 +197,15 @@ export function applyOutbox(state, queue) {
   let payments = [...state.payments];
   let later = [...(state.later ?? [])];
   let mine = state.mine?.expenses ?? [];
+  const notes = { ...state.mine?.notes };
   for (const it of queue) {
     if (it.status === 'failed') continue;
     const b = it.body;
-    if (it.action === 'delete_private') mine = mine.filter((e) => e.id !== b.id);
+    if (it.action === 'save_my_note') notes[b.id] = b.note;
+    else if (it.action === 'delete_private') mine = mine.filter((e) => e.id !== b.id);
     else if (it.action === 'save_private') {
       const old = b.id ? mine.find((e) => e.id === b.id) : null;
-      const e = { ...old, id: b.id || it.tempId, desc: b.desc, currency: b.currency, amount: b.amount, date: b.date, category: b.category ?? '', createdAt: old?.createdAt ?? Math.floor(it.at / 1000), pending: true };
+      const e = { ...old, id: b.id || it.tempId, desc: b.desc, currency: b.currency, amount: b.amount, date: b.date, category: b.category ?? '', note: b.note ?? old?.note ?? '', createdAt: old?.createdAt ?? Math.floor(it.at / 1000), pending: true };
       mine = old ? mine.map((x) => (x === old ? e : x)) : [e, ...mine];
     } else if (it.action === 'delete_expense') {
       if (it.status === 'pending') expenses = expenses.filter((e) => e.id !== b.id);
@@ -237,6 +243,7 @@ export function applyOutbox(state, queue) {
         amount: b.amount,
         date: b.date,
         category: b.category ?? '',
+        note: b.note ?? old?.note ?? '',
         splitType: b.splitType,
         kitty: !!b.kitty,
         inBudget: b.inBudget !== false,
@@ -247,11 +254,12 @@ export function applyOutbox(state, queue) {
         updatedAt: Math.floor(it.at / 1000),
         pending: true,
       };
+      if ('myNote' in b) notes[e.id] = b.myNote;
       expenses = old ? expenses.map((x) => (x === old ? e : x)) : [e, ...expenses];
     }
   }
   const byDate = (a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.createdAt - a.createdAt);
-  return { ...state, expenses: expenses.sort(byDate), payments: payments.sort(byDate), later, mine: { budget: 0, ...state.mine, expenses: mine } };
+  return { ...state, expenses: expenses.sort(byDate), payments: payments.sort(byDate), later, mine: { budget: 0, ...state.mine, notes, expenses: mine } };
 }
 
 // Try again whenever the connection comes back.

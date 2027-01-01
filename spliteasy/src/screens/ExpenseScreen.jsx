@@ -1,12 +1,13 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { send } from '../lib/outbox';
 import { isOn } from '../lib/switches';
 import { hasTool, laterItems, lastExpense, quickPicks, restExpense } from '../lib/trip';
 import { navigate } from '../lib/router';
 import { allocate, formatMoney, toMajorString, toMinor } from '../lib/money';
 import { ADMIN_MEMBER, people, useGroup } from '../lib/useGroup';
-import { guessCategory } from '../lib/categories';
-import { Avatar, CATEGORY_LIST, ErrorText, Segmented, Spinner, TopBar, todayISO, useToast } from '../components/ui.jsx';
+import { CATEGORY_LIST, categoriesOf, guessCategory } from '../lib/categories';
+import { Avatar, ErrorText, Segmented, Spinner, TopBar, todayISO, useToast } from '../components/ui.jsx';
+import CategorySheet from '../components/CategorySheet.jsx';
 import CurrencySelect from '../components/CurrencySelect.jsx';
 
 const SPLIT_OPTIONS = [
@@ -41,7 +42,7 @@ const inputsFrom = (e) => {
 };
 
 export default function ExpenseScreen({ groupId, expenseId, privateId, query }) {
-  const { state, error: loadError } = useGroup(groupId);
+  const { state, error: loadError, reload } = useGroup(groupId);
   const back = `/g/${groupId}`;
 
   if (!state) {
@@ -66,11 +67,19 @@ export default function ExpenseScreen({ groupId, expenseId, privateId, query }) 
   }
   // Keyed so the form re-initialises if the expense changes under us after a save elsewhere.
   const rest = !existing && query?.get('later') ? laterItems(state).find((l) => l.id === Number(query.get('later'))) : null;
-  const template = rest ? restExpense(rest) : !existing && query?.get('from') ? state.expenses.find((e) => e.id === Number(query.get('from'))) : null;
+  // Duplicate: a new expense filled in from one already there, saved only when the form is.
+  const copyId = !existing && !priv && Number(query?.get('copy'));
+  const copyPrivId = !existing && !priv && Number(query?.get('copyPrivate'));
+  const copyPriv = copyPrivId ? state.mine?.expenses.find((e) => e.id === copyPrivId) : null;
+  const copied = copyId ? state.expenses.find((e) => e.id === copyId) : null;
+  const template = rest ? restExpense(rest) : copied ? copied : !existing && query?.get('from') ? state.expenses.find((e) => e.id === Number(query.get('from'))) : null;
   return (
     <ExpenseForm
       key={existing ? `${existing.id}` : priv ? `p${priv.id}` : 'new'}
       state={state}
+      reload={reload}
+      copied={copied}
+      copyPriv={copyPriv}
       existing={existing}
       template={template}
       priv={priv}
@@ -93,20 +102,27 @@ function SwitchRow({ title, sub, checked, onChange, disabled }) {
   );
 }
 
-function ExpenseForm({ state, existing, template, priv, rest, startKitty, back }) {
+const MY_BUDGET_NOTE = "Nobody else can see this, and it doesn't touch the group's balances or totals. It counts in your personal budget.";
+
+function ExpenseForm({ state, reload, existing: live, copied, copyPriv, template, priv, rest, startKitty, back }) {
   const toast = useToast();
   const { group, meId } = state;
+  // The version this form started from: if the live one moves on, someone else saved it meanwhile.
+  const [existing] = useState(live);
   const involved = new Set(existing ? [...existing.payers.map((p) => p.m), ...existing.shares.map((s) => s.m)] : []);
   const members = state.members.filter((m) => !m.removed || involved.has(m.id));
   const activeIds = new Set(members.filter((m) => !m.removed).map((m) => m.id));
   const src = existing ?? template; // a new expense can start as a copy of an earlier one (quick add)
-  const start = src ?? priv;
-  const [onlyMe, setOnlyMe] = useState(!!priv); // nobody else ever sees it, and it stays out of balances
+  const start = src ?? priv ?? copyPriv;
+  const [onlyMe, setOnlyMe] = useState(!!priv || (!!copyPriv && isOn('private'))); // nobody else ever sees it, and it stays out of balances
   const canBePrivate = !existing && !priv && !rest && meId !== ADMIN_MEMBER && isOn('private');
 
   // The kitty pays when it's on and has a holder; an old kitty expense stays with whoever paid it then.
   const kittyOn = hasTool(state, 'kitty') && group.kittyHolder !== null;
   const kittyPayer = existing?.kitty ? existing.payers[0].m : group.kittyHolder;
+
+  // A duplicate keeps who paid, unless that was the kitty or someone who has left.
+  const paySrc = existing ?? (copied && !copied.kitty && copied.payers.every((p) => activeIds.has(p.m)) ? copied : null);
 
   const [desc, setDesc] = useState(start?.desc ?? '');
   const [currency, setCurrency] = useState(start?.currency ?? group.currency);
@@ -115,12 +131,12 @@ function ExpenseForm({ state, existing, template, priv, rest, startKitty, back }
   const [category, setCategory] = useState(start?.category ?? '');
   const [catAuto, setCatAuto] = useState(!start?.category); // suggest from the description until picked by hand
   const [payMode, setPayMode] = useState(
-    existing?.kitty || ((startKitty || template?.kitty) && kittyOn) ? 'kitty' : existing && existing.payers.length > 1 ? 'multi' : 'single',
+    existing?.kitty || ((startKitty || template?.kitty) && kittyOn) ? 'kitty' : paySrc && paySrc.payers.length > 1 ? 'multi' : 'single',
   );
   const multiPay = payMode === 'multi';
-  const [payer, setPayer] = useState(existing?.payers[0]?.m ?? (meId || members[0]?.id));
+  const [payer, setPayer] = useState(paySrc?.payers[0]?.m ?? (meId || members[0]?.id));
   const [paid, setPaid] = useState(() =>
-    Object.fromEntries((existing?.payers ?? []).map((p) => [p.m, toMajorString(p.a, existing.currency)])),
+    Object.fromEntries((paySrc?.payers ?? []).map((p) => [p.m, toMajorString(p.a, paySrc.currency)])),
   );
   const [splitType, setSplitType] = useState(src?.splitType ?? 'equal');
   const [selected, setSelected] = useState(
@@ -144,14 +160,28 @@ function ExpenseForm({ state, existing, template, priv, rest, startKitty, back }
   const [inBudget, setInBudget] = useState(src?.inBudget !== false);
   const hasBudget = hasTool(state, 'budget') && (group.budget?.total > 0 || Object.keys(group.budget?.cats ?? {}).length > 0);
   const catLeftOut = !!category && !!group.budget?.skip?.includes(category);
+  // Notes: one the group sees, one only you see. A private expense has just the one.
+  const notesOn = isOn('expense_notes');
+  const noteSrc = existing ?? copied ?? priv ?? copyPriv;
+  const myNoteWas = state.mine?.notes?.[(existing ?? copied)?.id] ?? '';
+  const [note, setNote] = useState(noteSrc?.note ?? '');
+  const [myNote, setMyNote] = useState(myNoteWas);
+  const [openNotes, setOpenNotes] = useState({ note: !!note, mine: !!myNote });
+  const [catSheet, setCatSheet] = useState(false);
+  const ownCats = categoriesOf(state).filter((c) => c.own && (isOn('categories') || c.id === category));
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [conflict, setConflict] = useState(false);
 
-  // Someone else saved this expense while we had it open.
+  // Someone else saved this expense while we had it open. (One still waiting to sync moves on by itself.)
+  const version = existing?.pending ? (live?.version ?? existing.version) : existing?.version;
   useEffect(() => {
-    if (existing && state.expenses.find((e) => e.id === existing.id)?.version !== existing.version) setConflict(true);
-  }, [state.expenses, existing]);
+    if (existing && live && live.version !== version) setConflict(true);
+  }, [live, existing, version]);
+
+  // Everything but the private note, to tell whether the shared part was changed.
+  const shared = JSON.stringify([desc, currency, amountText, date, category, splitType, payMode, payer, paid, [...selected].sort(), inputs, payLater, fullText, due, inBudget, note]);
+  const sharedWas = useRef(shared).current;
 
   const total = toMinor(amountText, currency);
 
@@ -225,6 +255,7 @@ function ExpenseForm({ state, existing, template, priv, rest, startKitty, back }
   async function save(e) {
     e.preventDefault();
     setError('');
+    if (existing && !existing.pending && notesOn && shared === sharedWas && myNote.trim() !== myNoteWas) return saveMyNote();
     if (!total) return setError('Please enter a valid amount');
     if (onlyMe) return savePrivate();
     if (laterOn && !full) return setError('Please enter the full price');
@@ -236,7 +267,7 @@ function ExpenseForm({ state, existing, template, priv, rest, startKitty, back }
       const res = await send('save_expense', {
         groupId: group.id,
         id: existing?.id,
-        version: existing?.version,
+        version,
         desc,
         currency,
         amount: total,
@@ -245,6 +276,7 @@ function ExpenseForm({ state, existing, template, priv, rest, startKitty, back }
         splitType,
         kitty: payMode === 'kitty',
         inBudget,
+        ...(notesOn ? { note, ...(meId !== ADMIN_MEMBER ? { myNote } : {}) } : {}),
         ...(rest ? { laterId: rest.id } : {}),
         ...(laterOn ? { later: { total: full, due } } : {}),
         payers,
@@ -259,10 +291,28 @@ function ExpenseForm({ state, existing, template, priv, rest, startKitty, back }
     }
   }
 
+  // Only the private note changed: the expense itself stays as it is, and nobody else notices.
+  async function saveMyNote() {
+    setBusy(true);
+    try {
+      const res = await send('save_my_note', { groupId: group.id, id: existing.id, note: myNote });
+      toast(res.queued ? "Saved on this phone. It'll sync when you're back online." : 'Private note saved');
+      navigate(back, { replace: true });
+    } catch (err) {
+      setError(err.message);
+      setBusy(false);
+    }
+  }
+
+  function duplicate() {
+    if ((shared !== sharedWas || myNote !== myNoteWas) && !window.confirm("Your changes here aren't saved. Duplicate the expense as it was before them?")) return;
+    navigate(`${back}/expense/new?${priv ? `copyPrivate=${priv.id}` : `copy=${existing.id}`}`, { replace: true });
+  }
+
   async function savePrivate() {
     setBusy(true);
     try {
-      const res = await send('save_private', { groupId: group.id, id: priv?.id, desc, currency, amount: total, date, category });
+      const res = await send('save_private', { groupId: group.id, id: priv?.id, desc, currency, amount: total, date, category, ...(notesOn ? { note } : {}) });
       toast(res.queued ? "Saved on this phone. It'll sync when you're back online." : priv ? 'Expense updated' : 'Saved. Only you can see it.');
       navigate(back, { replace: true });
     } catch (err) {
@@ -289,7 +339,7 @@ function ExpenseForm({ state, existing, template, priv, rest, startKitty, back }
     if (!window.confirm(`Delete “${existing.desc}”?${onlyPayment ? ` The ${formatMoney(linked.left, linked.currency)} still to pay is removed from Pay later too.` : ''}`)) return;
     setBusy(true);
     try {
-      const res = await send('delete_expense', { groupId: group.id, id: existing.id, version: existing.version });
+      const res = await send('delete_expense', { groupId: group.id, id: existing.id, version });
       toast(res.queued ? "Deleted on this phone. It'll sync when you're back online." : 'Expense deleted');
       navigate(back, { replace: true });
     } catch (err) {
@@ -302,7 +352,7 @@ function ExpenseForm({ state, existing, template, priv, rest, startKitty, back }
 
   return (
     <>
-      <TopBar back={back} title={existing || priv ? 'Edit expense' : rest ? 'Pay the rest' : 'Add expense'} />
+      <TopBar back={back} title={existing || priv ? 'Edit expense' : rest ? 'Pay the rest' : copied || copyPriv ? 'Duplicate expense' : 'Add expense'} />
       <main className="wrap page narrow">
         {conflict && (
           <div className="note warn" role="alert">
@@ -315,6 +365,11 @@ function ExpenseForm({ state, existing, template, priv, rest, startKitty, back }
         {(existing ?? priv)?.pending && (
           <p className="note">
             <span aria-hidden>⏳</span> Waiting to sync. Changes you make here are kept on this phone until you're back online.
+          </p>
+        )}
+        {(copied || copyPriv) && (
+          <p className="note">
+            <span aria-hidden>📋</span> A copy of <strong>{(copied ?? copyPriv).desc}</strong>, dated today. Change what you need, then save it.
           </p>
         )}
         {rest && (
@@ -344,7 +399,7 @@ function ExpenseForm({ state, existing, template, priv, rest, startKitty, back }
                 { value: 'me', label: '🔒 Only me' },
               ]}
             />
-            {onlyMe && <p className="muted small">Nobody else can see this, and it doesn't touch the group's balances or totals. It counts in your personal budget.</p>}
+            {onlyMe && <p className="muted small">{MY_BUDGET_NOTE}</p>}
           </div>
         )}
         {picks.length > 0 && (
@@ -362,7 +417,7 @@ function ExpenseForm({ state, existing, template, priv, rest, startKitty, back }
         <form className="stack" onSubmit={save}>
           <label className="field">
             <span>Description</span>
-            <input required maxLength={80} placeholder="e.g. Dinner at Thalassa" value={desc} onChange={(e) => (setDesc(e.target.value), catAuto && setCategory(guessCategory(e.target.value)))} />
+            <input required maxLength={80} placeholder="e.g. Dinner at Thalassa" value={desc} onChange={(e) => (setDesc(e.target.value), catAuto && setCategory(guessCategory(e.target.value, ownCats)))} />
           </label>
 
           {laterOn && (
@@ -419,16 +474,51 @@ function ExpenseForm({ state, existing, template, priv, rest, startKitty, back }
               <span>
                 Category{catAuto && category && <small className="muted"> · suggested</small>}
               </span>
-              <select value={category} onChange={(e) => (setCategory(e.target.value), setCatAuto(false))}>
+              <select
+                value={category}
+                onChange={(e) => {
+                  if (e.target.value === '+') return setCatSheet(true);
+                  setCategory(e.target.value);
+                  setCatAuto(false);
+                }}
+              >
                 <option value="">None</option>
-                {CATEGORY_LIST.map((c) => (
+                {[...CATEGORY_LIST, ...ownCats].map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.emoji} {c.label}
                   </option>
                 ))}
+                {isOn('categories') && <option value="+">{ownCats.length ? '＋ New or edit categories…' : '＋ New category…'}</option>}
               </select>
             </label>
           </div>
+
+          {notesOn && (
+            <div className="expense-notes">
+              {openNotes.note ? (
+                <label className="field">
+                  <span>📝 Note {!onlyMe && <span className="muted">(everyone in the group sees it)</span>}</span>
+                  <textarea rows={2} maxLength={500} value={note} onChange={(e) => setNote(e.target.value)} />
+                </label>
+              ) : (
+                <button type="button" className="link-btn" onClick={() => setOpenNotes((o) => ({ ...o, note: true }))}>
+                  📝 Add a note
+                </button>
+              )}
+              {!onlyMe &&
+                meId !== ADMIN_MEMBER &&
+                (openNotes.mine ? (
+                  <label className="field">
+                    <span>🔒 Private note <span className="muted">(only you see it)</span></span>
+                    <textarea rows={2} maxLength={500} value={myNote} onChange={(e) => setMyNote(e.target.value)} />
+                  </label>
+                ) : (
+                  <button type="button" className="link-btn" onClick={() => setOpenNotes((o) => ({ ...o, mine: true }))}>
+                    🔒 Add a private note
+                  </button>
+                ))}
+            </div>
+          )}
 
           {hasBudget && !onlyMe && (
             <div className="field box">
@@ -572,6 +662,11 @@ function ExpenseForm({ state, existing, template, priv, rest, startKitty, back }
               </button>
             )}
           </div>
+          {(existing || priv) && !group.closedAt && isOn('duplicate') && (
+            <button type="button" className="btn" disabled={busy} onClick={duplicate}>
+              📋 Duplicate
+            </button>
+          )}
           {existing && (
             <p className="muted small">
               Added by {people(state).name(existing.createdBy)}
@@ -580,6 +675,14 @@ function ExpenseForm({ state, existing, template, priv, rest, startKitty, back }
           )}
         </form>
       </main>
+      {catSheet && (
+        <CategorySheet
+          state={state}
+          reload={reload}
+          onClose={() => setCatSheet(false)}
+          onPick={(id) => (setCategory(id), setCatAuto(false), setCatSheet(false))}
+        />
+      )}
     </>
   );
 }

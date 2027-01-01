@@ -1,12 +1,13 @@
 // Pay later (things part paid, with the rest still to pay) and each person's own private budget.
 import { useState } from 'react';
 import { api } from '../lib/api';
+import { categoryOf } from '../lib/categories';
 import { linkProps } from '../lib/router';
 import { formatMoney, toMajorString, toMinor } from '../lib/money';
 import { isOn } from '../lib/switches';
 import { budgetTone, daysBetween, laterItems, myBudgetStatus } from '../lib/trip';
 import { ADMIN_MEMBER } from '../lib/useGroup';
-import { ErrorText, Sheet, categoryEmoji, formatDate, todayISO, useToast } from '../components/ui.jsx';
+import { ErrorText, Sheet, formatDate, todayISO, useToast } from '../components/ui.jsx';
 import { Progress } from './TripCards.jsx';
 
 // ---------- pay later ----------
@@ -45,7 +46,7 @@ export function LaterCard({ state, reload }) {
             <li key={l.id}>
               <button className="later-main" disabled={l.pending} onClick={() => setEditing(l)} aria-label={`Edit ${l.title}`}>
                 <span className="row-title">
-                  <span aria-hidden>{categoryEmoji(l.last.category)}</span> {l.title}
+                  <span aria-hidden>{categoryOf(state, l.last.category).emoji}</span> {l.title}
                 </span>
                 <span className="small">
                   <strong>{formatMoney(l.left, l.currency)}</strong> <span className="muted">left of {formatMoney(l.total, l.currency)}</span>

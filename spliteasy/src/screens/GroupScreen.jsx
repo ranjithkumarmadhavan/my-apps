@@ -12,12 +12,13 @@ import {
   Sheet,
   Spinner,
   TopBar,
-  categoryEmoji,
   formatDate,
   useToast,
   SyncNote,
   todayISO,
 } from '../components/ui.jsx';
+import CategorySheet from '../components/CategorySheet.jsx';
+import { categoryOf } from '../lib/categories';
 import CurrencySelect from '../components/CurrencySelect.jsx';
 import NotesTab, { PinnedStrip } from './NotesTab.jsx';
 import InsightsTab from './InsightsTab.jsx';
@@ -48,6 +49,7 @@ export default function GroupScreen({ id, tab, noteId, view, user }) {
   const on = useSwitches();
   const [settings, setSettings] = useState(false);
   const [tools, setTools] = useState(false);
+  const [cats, setCats] = useState(false);
   const [summary, setSummary] = useState(false);
   const [addingNote, setAddingNote] = useState(false);
   const [addingTrip, setAddingTrip] = useState(false);
@@ -223,10 +225,12 @@ export default function GroupScreen({ id, tab, noteId, view, user }) {
           state={state}
           reload={reload}
           onClose={() => setSettings(false)}
+          onCategories={() => (setSettings(false), setCats(true))}
           onTools={() => (setSettings(false), setTools(true))}
           onSummary={() => (setSettings(false), setSummary(true))}
         />
       )}
+      {cats && <CategorySheet state={state} reload={reload} onClose={() => setCats(false)} />}
       {tools && <TripToolsSheet state={state} reload={reload} onClose={() => setTools(false)} />}
       {summary && <SummarySheet state={state} onClose={() => setSummary(false)} />}
       <DocViewerHost />
@@ -280,11 +284,11 @@ function ExpensesTab({ state, reload }) {
         {month.items.map((it) =>
           it.kind === 'm' ? (
             <li key={`m${it.e.id}`}>
-              <PrivateRow e={it.e} groupId={state.group.id} />
+              <PrivateRow e={it.e} emoji={categoryOf(state, it.e.category).emoji} groupId={state.group.id} />
             </li>
           ) : it.kind === 'e' ? (
             <li key={`e${it.e.id}`}>
-              <ExpenseRow e={it.e} me={me} name={name} groupId={state.group.id} />
+              <ExpenseRow e={it.e} emoji={categoryOf(state, it.e.category).emoji} myNote={state.mine?.notes?.[it.e.id]} me={me} name={name} groupId={state.group.id} />
             </li>
           ) : (
             <li key={`p${it.p.id}`}>
@@ -307,16 +311,17 @@ function DateBox({ iso }) {
 }
 
 /** An "only me" expense: shown in the list to nobody but its owner. */
-function PrivateRow({ e, groupId }) {
+function PrivateRow({ e, emoji, groupId }) {
   return (
     <a className="list-row private-row" {...linkProps(`/g/${groupId}/private/${e.id}`)}>
       <DateBox iso={e.date} />
       <span className="cat-icon" aria-hidden>
-        {categoryEmoji(e.category)}
+        {emoji}
       </span>
       <span className="row-main">
         <span className="row-title">{e.desc}</span>
         <span className="row-sub">{e.pending ? '⏳ Waiting to sync · ' : ''}🔒 Only you can see this</span>
+        {e.note && isOn('expense_notes') && <span className="row-sub row-note">📝 {e.note}</span>}
       </span>
       <span className="row-end">
         <Money amount={e.amount} currency={e.currency} tone="plain" />
@@ -325,7 +330,7 @@ function PrivateRow({ e, groupId }) {
   );
 }
 
-function ExpenseRow({ e, me, name, groupId }) {
+function ExpenseRow({ e, emoji, myNote, me, name, groupId }) {
   const paid = e.payers.find((p) => p.m === me)?.a ?? 0;
   const share = e.shares.find((s) => s.m === me)?.a ?? 0;
   const effect = paid - share;
@@ -339,7 +344,7 @@ function ExpenseRow({ e, me, name, groupId }) {
     <a className="list-row" {...linkProps(`/g/${groupId}/expense/${e.id}`)}>
       <DateBox iso={e.date} />
       <span className="cat-icon" aria-hidden>
-        {categoryEmoji(e.category)}
+        {emoji}
       </span>
       <span className="row-main">
         <span className="row-title">{e.desc}</span>
@@ -347,6 +352,8 @@ function ExpenseRow({ e, me, name, groupId }) {
           {e.pending && <span className="pending-tag">⏳ Waiting to sync · </span>}
           {payers}
         </span>
+        {e.note && isOn('expense_notes') && <span className="row-sub row-note">📝 {e.note}</span>}
+        {myNote && isOn('expense_notes') && <span className="row-sub row-note">🔒 {myNote}</span>}
       </span>
       <span className="row-end">
         {adminView ? (
@@ -797,6 +804,12 @@ export function describeActivity(a, name, obj) {
       return `${a.name} deleted their SplitEasy account and is now listed by name only`;
     case 'expense_add':
       return `${who} added “${a.desc}” (${money}${a.rest ? `, ${formatMoney(a.rest, a.currency)} to pay later` : ''})`;
+    case 'category_add':
+      return `${who} added the category ${a.emoji} ${a.name}`;
+    case 'category_edit':
+      return a.was === a.name ? `${who} changed the category ${a.emoji} ${a.name}` : `${who} renamed the category “${a.was}” to ${a.emoji} ${a.name}`;
+    case 'category_delete':
+      return `${who} deleted the category ${a.emoji} ${a.name}`;
     case 'later_edit':
       return `${who} changed “${a.desc}” in Pay later (full price ${money})`;
     case 'later_delete':
@@ -887,7 +900,7 @@ function ActivityTab({ state }) {
 
 // ---------- settings ----------
 
-function SettingsSheet({ state, reload, onClose, onTools, onSummary }) {
+function SettingsSheet({ state, reload, onClose, onCategories, onTools, onSummary }) {
   const toast = useToast();
   const { group } = state;
   const [name, setName] = useState(group.name);
@@ -1022,6 +1035,11 @@ function SettingsSheet({ state, reload, onClose, onTools, onSummary }) {
         <button className="btn" onClick={onTools}>
           🧳 Trip tools{group.features?.length ? ` · ${group.features.length} on` : ''}
         </button>
+        {isOn('categories') && (
+          <button className="btn" onClick={onCategories}>
+            🏷️ Categories{state.categories?.length ? ` · ${state.categories.length} of your own` : ''}
+          </button>
+        )}
         {state.meId !== ADMIN_MEMBER && (
           <button className="btn" onClick={toggleMute}>
             {group.muted ? '🔔 Unmute this group' : '🔕 Mute this group'}

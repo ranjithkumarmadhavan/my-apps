@@ -1523,6 +1523,7 @@ button.chip.on {
   --cat-bills: #00b894;
   --cat-other: #008a17;
   --cat-none: #a3aca8;
+  --cat-own: #4b5a66; /* a group's own categories */
   --viz-paid: #257de0;
   --viz-share: #f47230;
 }
@@ -1537,6 +1538,7 @@ button.chip.on {
     --cat-bills: #00a888;
     --cat-other: #0aac23;
     --cat-none: #5f6b66;
+    --cat-own: #a9bac6;
     --viz-paid: #338ced;
     --viz-share: #e76624;
   }
@@ -2932,4 +2934,48 @@ a.chip:hover {
   display: flex;
   justify-content: space-between;
   gap: 12px;
+}
+
+/* ---------- notes on expenses, own categories ---------- */
+.expense-notes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+}
+
+.expense-notes .field {
+  flex: 1 1 100%;
+}
+
+.row-note {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.own-cats {
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+}
+
+.own-cats li {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+
+.own-cats .row-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.own-cats .link-btn {
+  align-self: center;
+}
+
+.own-cats .link-btn.neg {
+  color: var(--neg);
 }

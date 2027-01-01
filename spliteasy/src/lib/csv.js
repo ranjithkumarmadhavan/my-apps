@@ -1,5 +1,6 @@
 // CSV export of a group: one row per expense or payment, plus a column per person
 // showing how that row changed their balance (positive = they get back).
+import { CATEGORY_LIST, categoryOf } from './categories';
 import { toMajorString } from './money';
 
 const cell = (v) => {
@@ -10,7 +11,7 @@ const cell = (v) => {
 export function groupCsv(state) {
   const members = state.members;
   const name = (id) => members.find((m) => m.id === id)?.name ?? 'Unknown';
-  const header = ['Date', 'Type', 'Description', 'Category', 'Currency', 'Amount', 'Paid by', ...members.map((m) => m.name)];
+  const header = ['Date', 'Type', 'Description', 'Category', 'Note', 'Currency', 'Amount', 'Paid by', ...members.map((m) => m.name)];
   const rows = [];
 
   for (const e of state.expenses) {
@@ -24,7 +25,8 @@ export function groupCsv(state) {
         e.date,
         'Expense',
         e.desc,
-        e.category,
+        CATEGORY_LIST.some((c) => c.id === e.category) || !e.category ? e.category : categoryOf(state, e.category).label,
+        e.note ?? '',
         e.currency,
         toMajorString(e.amount, e.currency),
         e.payers.map((p) => `${name(p.m)} (${toMajorString(p.a, e.currency)})`).join('; '),
@@ -40,6 +42,7 @@ export function groupCsv(state) {
         p.date,
         'Payment',
         `${name(p.from)} paid ${name(p.to)}${p.note ? ` (${p.note})` : ''}`,
+        '',
         '',
         p.currency,
         toMajorString(p.amount, p.currency),

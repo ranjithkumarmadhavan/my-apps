@@ -8,7 +8,7 @@
  * - Everywhere else the user becomes a name-only guest (UPI ID removed), so the other
  *   members' expenses and balances stay intact.
  * - Documents they marked "Only me" are deleted, files included; shared ones stay with the group.
- * - Their private expenses and personal budgets are deleted.
+ * - Their private expenses, private notes on expenses and personal budgets are deleted.
  */
 declare(strict_types=1);
 
@@ -34,6 +34,9 @@ return function (PDO $db, array $user): void {
 
     if ($db->query("SHOW TABLES LIKE 'se_private'")->fetchColumn()) {
         $db->prepare('DELETE p FROM se_private p JOIN se_members m ON m.id = p.member_id WHERE m.user_id = ?')->execute([$uid]);
+    }
+    if ($db->query("SHOW TABLES LIKE 'se_expense_notes'")->fetchColumn()) {
+        $db->prepare('DELETE n FROM se_expense_notes n JOIN se_members m ON m.id = n.member_id WHERE m.user_id = ?')->execute([$uid]);
     }
     if ($db->query("SHOW COLUMNS FROM se_members LIKE 'my_budget'")->fetchColumn()) {
         $db->prepare('UPDATE se_members SET my_budget = 0 WHERE user_id = ?')->execute([$uid]);

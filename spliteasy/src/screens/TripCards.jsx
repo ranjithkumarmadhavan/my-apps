@@ -2,15 +2,15 @@
 // the shared kitty, quick add, changes waiting to sync, and a closed trip.
 import { useState } from 'react';
 import { api } from '../lib/api';
+import { categoriesOf, categoryOf } from '../lib/categories';
 import { fullUrl, linkProps } from '../lib/router';
 import { formatMoney, toMajorString, toMinor } from '../lib/money';
 import { people } from '../lib/useGroup';
 import { send, discard, keepMine } from '../lib/outbox';
 import { isOn } from '../lib/switches';
 import { TOOLS, budgetStatus, budgetTone, hasTool, kittyStatus, quickPicks, whatsappShare } from '../lib/trip';
-import { Avatar, CATEGORY_LIST, ErrorText, Sheet, formatDate, todayISO, useToast } from '../components/ui.jsx';
+import { Avatar, ErrorText, Sheet, formatDate, todayISO, useToast } from '../components/ui.jsx';
 
-const catLabel = (id) => CATEGORY_LIST.find((c) => c.id === id) ?? { label: 'No category', emoji: '🧾' };
 const TONE_LABEL = { good: 'On track', warning: 'Getting close', critical: 'Over budget' };
 
 // ---------- turning tools on ----------
@@ -152,7 +152,7 @@ export function TripToolsSheet({ state, reload, onClose }) {
             </label>
             {showCats ? (
               <div className="cat-budgets">
-                {CATEGORY_LIST.map((c) => (
+                {categoriesOf(state).map((c) => (
                   <label key={c.id} className="rate-row">
                     <span>
                       {c.emoji} {c.label}
@@ -170,7 +170,7 @@ export function TripToolsSheet({ state, reload, onClose }) {
             <div className="field">
               <span>Leave out of the budget</span>
               <div className="chip-row">
-                {CATEGORY_LIST.map((c) => (
+                {categoriesOf(state).map((c) => (
                   <button
                     type="button"
                     key={c.id}
@@ -317,7 +317,7 @@ export function BudgetCard({ state, onEdit }) {
         <ul className="cat-budget-list">
           {b.cats.map((c) => {
             const t = budgetTone(c.spent, c.budget);
-            const l = catLabel(c.id);
+            const l = categoryOf(state, c.id);
             return (
               <li key={c.id}>
                 <span className="cat-budget-head">
@@ -501,6 +501,7 @@ export function QuickStrip({ state }) {
 const describe = (it, state) => {
   const b = it.body;
   if (it.action === 'save_payment') return b.kind === 'kitty_in' ? 'Money added to the kitty' : 'A payment';
+  if (it.action === 'save_my_note') return `Your private note on “${state.expenses.find((e) => e.id === b.id)?.desc ?? 'an expense'}”`;
   if (it.action === 'delete_private') return 'Deleting a private expense';
   if (it.action === 'delete_expense') return `Deleting “${state.expenses.find((e) => e.id === b.id)?.desc ?? 'an expense'}”`;
   return `“${b.desc}”`;

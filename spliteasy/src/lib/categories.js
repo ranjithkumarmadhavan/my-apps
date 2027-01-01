@@ -1,3 +1,22 @@
+// Expense categories: the built-in ones, plus each group's own (state.categories, ids like "c12").
+
+export const CATEGORY_LIST = [
+  { id: 'food', label: 'Food', emoji: '🍽️' },
+  { id: 'travel', label: 'Travel', emoji: '🚕' },
+  { id: 'stay', label: 'Stay', emoji: '🏨' },
+  { id: 'shopping', label: 'Shopping', emoji: '🛍️' },
+  { id: 'fun', label: 'Fun', emoji: '🎉' },
+  { id: 'bills', label: 'Bills', emoji: '🧾' },
+  { id: 'other', label: 'Other', emoji: '📦' },
+];
+
+const NO_CATEGORY = { id: '', label: 'No category', emoji: '🧾' };
+const ownCategories = (state) => (state.categories ?? []).map((c) => ({ id: c.id, label: c.name, emoji: c.emoji, own: true }));
+
+/** Built-in categories first, then the group's own. */
+export const categoriesOf = (state) => [...CATEGORY_LIST, ...ownCategories(state)];
+export const categoryOf = (state, id) => (id && categoriesOf(state).find((c) => c.id === id)) || NO_CATEGORY;
+
 // Suggests an expense category from its description ("Dinner at Thalassa" -> food).
 // The word that appears first in the description wins.
 
@@ -12,7 +31,11 @@ const WORDS = {
 
 const RES = Object.entries(WORDS).map(([id, words]) => [id, new RegExp(`(?:^|[^a-z])(?:${words.replace(/ /g, '|')})(?![a-z])`, 'i')]);
 
-export function guessCategory(desc) {
+/** `own` = the group's own categories: one whose name is in the description wins. */
+export function guessCategory(desc, own = []) {
+  const text = ` ${desc.toLowerCase().replace(/\s+/g, ' ')} `;
+  const named = own.find((c) => text.includes(` ${c.label.toLowerCase()} `));
+  if (named) return named.id;
   let best = '';
   let at = Infinity;
   for (const [id, re] of RES) {

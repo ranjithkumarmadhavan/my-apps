@@ -22,8 +22,9 @@ const IDEA_APPS = ['spliteasy', 'site', 'new', 'other'];
 const IDEA_STATUSES = ['new', 'planned', 'done'];
 const FEATURES = ['budget', 'kitty', 'checklist', 'plan', 'polls', 'quick', 'docs']; // optional trip tools, per group
 // Features the system admin can switch off for everyone (mirrors SWITCHES / ACTION_SWITCH in index.php).
-const SWITCHES = ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push', 'later', 'private', 'mybudget'];
+const SWITCHES = ['budget', 'kitty', 'plan', 'docs', 'checklist', 'polls', 'quick', 'split_last', 'offline', 'close', 'summary', 'remind', 'shortcut', 'push', 'later', 'private', 'mybudget', 'duplicate', 'expense_notes', 'categories'];
 const ACTION_SWITCH = {
+  save_my_note: 'expense_notes', save_category: 'categories', delete_category: 'categories',
   save_later: 'later', save_private: 'private', my_budget: 'mybudget',
   save_item: 'checklist', toggle_item: 'checklist', delete_item: 'checklist',
   save_plan: 'plan', delete_plan: 'plan',
@@ -37,6 +38,8 @@ const PLAN_MAX = 300;
 const POLLS_MAX = 100;
 const DOCS_MAX = 50;
 const PRIVATE_MAX = 1000;
+const CATEGORIES_MAX = 30;
+const EXPENSE_NOTE_MAX = 500;
 const DOC_BYTES = 10485760; // 10 MB per file
 const DOC_KINDS = ['flight', 'stay', 'cab', 'train', 'entry', 'other'];
 const PUSH_KINDS = ['money', 'tags', 'remind', 'tickets', 'polls', 'items'];
@@ -108,6 +111,8 @@ const db = {
   members: [], // { id, groupId, userId, name, upi, removed }
   expenses: [], // { id, groupId, desc, currency, amount, date, category, splitType, seq, version, payers, shares, createdBy, updatedBy, createdAt, updatedAt, deleted }
   later: [], // { id, groupId, title, currency, total, due, version, by }
+  categories: [], // { id, groupId, name, emoji, by }: a group's own; expenses store "c<id>"
+  expenseNotes: [], // { expenseId, m, note }: a person's own note on a shared expense, only they see it
   privates: [], // { id, groupId, by, desc, currency, amount, date, category, clientId, createdAt }: only `by` ever sees them
   payments: [], // { id, groupId, from, to, currency, amount, date, note, createdBy, createdAt, deleted }
   notes: [], // { id, groupId, body, pinned, version, by, createdAt, updatedAt, tags: [{ m, by, at, seen }] }
@@ -373,13 +378,14 @@ function spliteasyDeleteUser(user) {
   for (const d of db.docs.filter((x) => x.private && mine.has(x.by))) db.files.delete(d.file);
   db.docs = db.docs.filter((x) => !(x.private && mine.has(x.by)));
   db.privates = db.privates.filter((x) => !mine.has(x.by));
+  db.expenseNotes = db.expenseNotes.filter((x) => !mine.has(x.m));
   for (const g of db.groups.filter((x) => x.ownerId === user.id)) {
     const heir = db.members
       .filter((m) => m.groupId === g.id && m.userId !== null && m.userId !== user.id && !m.removed)
       .sort((a, b) => a.id - b.id)[0];
     if (heir) g.ownerId = heir.userId;
     else {
-      for (const k of ['members', 'expenses', 'later', 'privates', 'payments', 'notes', 'contacts', 'checklist', 'plan', 'polls', 'docs', 'activity']) db[k] = db[k].filter((x) => x.groupId !== g.id);
+      for (const k of ['members', 'expenses', 'later', 'categories', 'privates', 'payments', 'notes', 'contacts', 'checklist', 'plan', 'polls', 'docs', 'activity']) db[k] = db[k].filter((x) => x.groupId !== g.id);
       db.groups = db.groups.filter((x) => x !== g);
     }
   }
@@ -407,6 +413,12 @@ function bump(group) {
 }
 
 const bumpQuiet = (group) => (group.version += 1);
+const ownCategories = (gid) => db.categories.filter((c) => c.groupId === gid).map((c) => `c${c.id}`);
+const cleanCategory = (gid, v) => (typeof v === 'string' && [...CATEGORIES, ...ownCategories(gid)].includes(v) ? v : '');
+function saveMyNote(expenseId, m, note) {
+  db.expenseNotes = db.expenseNotes.filter((n) => !(n.expenseId === expenseId && n.m === m));
+  if (note) db.expenseNotes.push({ expenseId, m, note });
+}
 function laterTotal(value, paid) {
   if (!Number.isInteger(value) || value > MAX_AMOUNT) fail('Please enter the full price');
   if (value <= paid) fail("The full price must be more than what's already paid");
@@ -487,7 +499,9 @@ function groupState(group, meId, uid) {
       .filter((l) => l.groupId === gid)
       .sort((a, b) => (a.due === null) - (b.due === null) || (a.due < b.due ? -1 : a.due > b.due ? 1 : a.id - b.id))
       .map(({ groupId, ...l }) => l),
+    categories: db.categories.filter((c) => c.groupId === gid).map((c) => ({ id: `c${c.id}`, name: c.name, emoji: c.emoji, by: c.by })),
     mine: {
+      notes: Object.fromEntries(db.expenseNotes.filter((n) => n.m === meId && db.expenses.some((e) => e.id === n.expenseId && e.groupId === gid && !e.deleted)).map((n) => [n.expenseId, n.note])),
       budget: db.members.find((m) => m.id === meId)?.myBudget ?? 0,
       expenses: db.privates
         .filter((p) => p.groupId === gid && p.by === meId)
@@ -859,7 +873,7 @@ function spliteasy(body, ctx) {
       const [group] = membership(Number(body.id), uid);
       if (group.ownerId !== uid) fail('Only the person who created the group can delete it', 403);
       for (const d of db.docs.filter((x) => x.groupId === group.id)) db.files.delete(d.file);
-      for (const k of ['members', 'expenses', 'later', 'privates', 'payments', 'notes', 'contacts', 'checklist', 'plan', 'polls', 'docs', 'activity']) db[k] = db[k].filter((x) => x.groupId !== group.id);
+      for (const k of ['members', 'expenses', 'later', 'categories', 'privates', 'payments', 'notes', 'contacts', 'checklist', 'plan', 'polls', 'docs', 'activity']) db[k] = db[k].filter((x) => x.groupId !== group.id);
       db.groups = db.groups.filter((g) => g !== group);
       return { ok: true };
     }
@@ -919,7 +933,7 @@ function spliteasy(body, ctx) {
       const currency = cleanCurrency(body.currency);
       const amount = validAmount(body.amount);
       const date = validDate(body.date);
-      const category = CATEGORIES.includes(body.category) ? body.category : '';
+      const category = cleanCategory(gid, body.category);
       const type = String(body.splitType ?? '');
       if (!desc) fail('Please add a description');
       if (!currency) fail('Unknown currency');
@@ -963,6 +977,7 @@ function spliteasy(body, ctx) {
       }
 
       const t = now();
+      const note = 'note' in body && switchOn('expense_notes') ? longText(body.note, EXPENSE_NOTE_MAX, 'A note') : (existing?.note ?? '');
       const inBudget = 'inBudget' in body ? !!body.inBudget : (existing?.inBudget ?? true);
       // Part paid now, the rest later: a new pay-later item, or a payment towards one.
       const wanted = existing ? existing.laterId : (body.laterId ?? null);
@@ -979,7 +994,8 @@ function spliteasy(body, ctx) {
         db.later.push({ id: laterId, groupId: gid, title: desc, currency, total: full, due, version: 1, by: me });
         rest = full - amount;
       }
-      const fields = { desc, currency, amount, date, category, splitType: type, kitty, inBudget, laterId, payers, shares, updatedBy: me, updatedAt: t };
+      const myNote = 'myNote' in body && me !== ADMIN_MEMBER && switchOn('expense_notes') ? longText(body.myNote, EXPENSE_NOTE_MAX, 'A note') : null;
+      const fields = { desc, currency, amount, date, category, note, splitType: type, kitty, inBudget, laterId, payers, shares, updatedBy: me, updatedAt: t };
       let eid;
       if (existing) {
         Object.assign(existing, fields, { version: existing.version + 1 });
@@ -989,6 +1005,7 @@ function spliteasy(body, ctx) {
         db.expenses.push({ id: eid, groupId: gid, seq, version: 1, clientId: cid, createdBy: me, createdAt: t, deleted: false, ...fields });
         group.seq += 1;
       }
+      if (myNote !== null) saveMyNote(eid, me, myNote);
       logActivity(gid, me, { type: existing ? 'expense_edit' : 'expense_add', desc, currency, amount, ...(rest ? { rest } : {}) });
       bump(group);
       if (!existing) {
@@ -1011,9 +1028,56 @@ function spliteasy(body, ctx) {
       if (!e) fail('This expense was already deleted', 409);
       if (e.version !== Number(body.version ?? 0)) fail('Someone else just changed this expense. Reload to see their changes.', 409);
       Object.assign(e, { deleted: true, updatedBy: me, updatedAt: now() });
+      db.expenseNotes = db.expenseNotes.filter((n) => n.expenseId !== e.id);
       // The last payment towards a pay-later item takes the item with it.
       if (e.laterId !== null && !db.expenses.some((x) => x.laterId === e.laterId && !x.deleted)) db.later = db.later.filter((l) => l.id !== e.laterId);
       logActivity(group.id, me, { type: 'expense_delete', desc: e.desc, currency: e.currency, amount: e.amount });
+      bump(group);
+      return { ok: true };
+    }
+
+    case 'save_my_note': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      if (me === ADMIN_MEMBER) fail('Only members can keep private notes here', 403);
+      const e = db.expenses.find((x) => x.id === Number(body.id) && x.groupId === group.id && !x.deleted);
+      if (!e) fail('This expense was deleted', 404);
+      saveMyNote(e.id, me, longText(body.note, EXPENSE_NOTE_MAX, 'A note'));
+      bumpQuiet(group);
+      return { ok: true };
+    }
+
+    case 'save_category': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const name = cleanText(body.name, 24);
+      if (!name) fail('Please name the category');
+      const emoji = String(body.emoji ?? '').trim() ? validEmoji(body.emoji) : '🏷️';
+      let id = Number(String(body.id ?? '').replace(/^c/, '')) || 0;
+      const row = id ? findRow('categories', group, id, 'This category was already deleted') : null;
+      const all = db.categories.filter((c) => c.groupId === group.id);
+      if ([...CATEGORIES, ...all.filter((c) => c.id !== id).map((c) => c.name.toLowerCase())].includes(name.toLowerCase())) fail('There is already a category with that name');
+      if (row) {
+        logActivity(group.id, me, { type: 'category_edit', name, emoji, was: row.name });
+        Object.assign(row, { name, emoji });
+      } else {
+        if (all.length >= CATEGORIES_MAX) fail(`A group can have at most ${CATEGORIES_MAX} categories of its own`);
+        id = nextId('categories');
+        db.categories.push({ id, groupId: group.id, name, emoji, by: me });
+        logActivity(group.id, me, { type: 'category_add', name, emoji });
+      }
+      bump(group);
+      return { categoryId: `c${id}` };
+    }
+
+    case 'delete_category': {
+      const [group, me] = membership(Number(body.groupId), uid);
+      const row = findRow('categories', group, Number(String(body.id ?? '').replace(/^c/, '')), 'This category was already deleted');
+      const cat = `c${row.id}`;
+      for (const x of [...db.expenses, ...db.privates]) if (x.groupId === group.id && x.category === cat) x.category = '';
+      const { [cat]: _, ...cats } = group.budget.cats ?? {};
+      const skip = (group.budget.skip ?? []).filter((c) => c !== cat);
+      if (group.budget.cats) group.budget = { total: group.budget.total, cats, ...(skip.length ? { skip } : {}) };
+      db.categories = db.categories.filter((c) => c !== row);
+      logActivity(group.id, me, { type: 'category_delete', name: row.name, emoji: row.emoji });
       bump(group);
       return { ok: true };
     }
@@ -1051,8 +1115,9 @@ function spliteasy(body, ctx) {
         currency: cleanCurrency(body.currency),
         amount: validAmount(body.amount),
         date: validDate(body.date),
-        category: CATEGORIES.includes(body.category) ? body.category : '',
+        category: cleanCategory(group.id, body.category),
       };
+      if ('note' in body && switchOn('expense_notes')) fields.note = longText(body.note, EXPENSE_NOTE_MAX, 'A note');
       if (!fields.desc) fail('Please add a description');
       if (!fields.currency) fail('Unknown currency');
       let id = Number(body.id ?? 0);
@@ -1066,7 +1131,7 @@ function spliteasy(body, ctx) {
         if (saved) return { privateId: saved.id };
         if (db.privates.filter((p) => p.by === me).length >= PRIVATE_MAX) fail('You have too many private expenses here. Delete some old ones first.');
         id = nextId('privates');
-        db.privates.push({ id, groupId: group.id, by: me, clientId: cid, createdAt: now(), ...fields });
+        db.privates.push({ id, groupId: group.id, by: me, clientId: cid, createdAt: now(), note: '', ...fields });
       }
       bumpQuiet(group);
       return { privateId: id };
@@ -1244,14 +1309,15 @@ function spliteasy(body, ctx) {
         const total = b.total ?? 0;
         if (!Number.isInteger(total) || total < 0 || total > MAX_AMOUNT) fail('Please check the budget');
         const cats = {};
+        const known = [...CATEGORIES, ...ownCategories(gid)];
         for (const [c, v] of Object.entries(b.cats ?? {})) {
-          if (!CATEGORIES.includes(c)) continue;
+          if (!known.includes(c)) continue;
           if (!Number.isInteger(v) || v < 0 || v > MAX_AMOUNT) fail('Please check the category budgets');
           if (v > 0) cats[c] = v;
         }
         // Categories left out of the budget (older app versions don't send the list: keep it).
         const wantSkip = 'skip' in b ? b.skip : group.budget.skip;
-        const skip = CATEGORIES.filter((c) => (Array.isArray(wantSkip) ? wantSkip : []).includes(c));
+        const skip = known.filter((c) => (Array.isArray(wantSkip) ? wantSkip : []).includes(c));
         budget = { total, cats, ...(skip.length ? { skip } : {}) };
         if (JSON.stringify(budget) !== JSON.stringify(group.budget)) requireSwitch('budget');
       }
