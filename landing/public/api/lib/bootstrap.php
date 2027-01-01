@@ -83,16 +83,26 @@ function db(): PDO
 function migrate(PDO $db, string $name, array $steps): void
 {
     $db->exec('CREATE TABLE IF NOT EXISTS app_schema (name VARCHAR(40) PRIMARY KEY, version INT NOT NULL) ENGINE=InnoDB');
-    $st = $db->prepare('SELECT version FROM app_schema WHERE name = ?');
-    $st->execute([$name]);
-    $done = (int) ($st->fetchColumn() ?: 0);
-    if ($done >= count($steps)) {
+    $version = function () use ($db, $name): int {
+        $st = $db->prepare('SELECT version FROM app_schema WHERE name = ?');
+        $st->execute([$name]);
+        return (int) ($st->fetchColumn() ?: 0);
+    };
+    if ($version() >= count($steps)) {
         return;
     }
-    for ($i = $done; $i < count($steps); $i++) {
-        $db->exec($steps[$i]);
-        $db->prepare('INSERT INTO app_schema (name, version) VALUES (?, ?) ON DUPLICATE KEY UPDATE version = VALUES(version)')
-            ->execute([$name, $i + 1]);
+    // Requests arriving together right after a deploy: one upgrades, the others wait for it.
+    if ((int) $db->query("SELECT GET_LOCK(CONCAT(DATABASE(), ':schema'), 30)")->fetchColumn() !== 1) {
+        fail('The app is being updated. Try again in a minute.', 503);
+    }
+    try {
+        for ($i = $version(); $i < count($steps); $i++) {
+            $db->exec($steps[$i]);
+            $db->prepare('INSERT INTO app_schema (name, version) VALUES (?, ?) ON DUPLICATE KEY UPDATE version = VALUES(version)')
+                ->execute([$name, $i + 1]);
+        }
+    } finally {
+        $db->query("SELECT RELEASE_LOCK(CONCAT(DATABASE(), ':schema'))")->fetchColumn();
     }
 }
 
